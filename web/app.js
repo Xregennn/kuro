@@ -72,6 +72,7 @@
     alertLimit: ALERT_STEP,
     selectedId: null,
     selectedFlow: null,
+    mode: "flows", // or "apps"
   };
 
   /* ---------- Language ---------- */
@@ -188,7 +189,7 @@
     if (!words.length) return true;
     const text = fold([
       flow.process ?? "", flow.pid ?? "", localAddress(flow), remoteAddress(flow),
-      flow.dns_query ?? "", flow.exe_path ?? "", flow.state, flow.protocol,
+      flow.dns_query ?? "", flow.remote_host ?? "", flow.service ?? "", flow.exe_path ?? "", flow.state, flow.protocol,
     ].join("\n"));
     return words.every((word) => text.includes(word));
   };
@@ -198,7 +199,7 @@
     pid: (flow) => flow.pid,
     protocol: (flow) => flow.protocol,
     local: localAddress,
-    remote: remoteAddress,
+    remote: (flow) => flow.remote_host ?? remoteAddress(flow),
     state: (flow) => flow.state,
     bytes: (flow) => flow.bytes,
     last_seen: (flow) => -ageSeconds(flow),
@@ -275,11 +276,12 @@
     cell.append(wrap);
     return { cell, ip, port };
   };
-  const setAddress = (parts, ip, port) => {
+  const setAddress = (parts, ip, port, host) => {
     const missing = !known(ip);
-    setText(parts.ip, missing ? "–" : ip.includes(":") ? `[${ip}]` : ip);
+    const shown = known(host) ? clean(host) : null;
+    setText(parts.ip, missing ? "–" : shown ?? (ip.includes(":") ? `[${ip}]` : ip));
     setText(parts.port, missing ? "" : `:${port ?? "?"}`);
-    setAttr(parts.cell, "title", missing ? null : address(ip, port ?? "?"));
+    setAttr(parts.cell, "title", missing ? null : [shown, address(ip, port ?? "?")].filter(Boolean).join("\n"));
     parts.cell.classList.toggle("is-unknown", missing);
   };
 
@@ -295,11 +297,14 @@
     open.type = "button";
     open.tabIndex = -1;
     open.translate = false;
+    const name = el("span");
+    const service = el("span", "row-note");
+    open.append(name, service);
     cells.process.append(open);
     const proto = el("span", "proto");
     proto.translate = false;
     cells.protocol.append(proto);
-    return { tr, open, proto, pid: cells.pid, state: cells.state, bytes: cells.bytes, seen: cells.last_seen, local: addressParts(cells.local), remote: addressParts(cells.remote) };
+    return { tr, open, name, service, proto, pid: cells.pid, state: cells.state, bytes: cells.bytes, seen: cells.last_seen, local: addressParts(cells.local), remote: addressParts(cells.remote) };
   };
 
   const setProto = (node, protocol) => {
@@ -307,18 +312,26 @@
     const className = `proto proto-${PROTOCOLS.includes(protocol) ? protocol.toLowerCase() : "other"}`;
     if (node.className !== className) node.className = className;
   };
-  const processName = (flow) => (known(flow.process) ? clean(flow.process) : t("ui.value.unknown"));
+  // The system drops the owner of a TCP connection that is closing.
+  const isOwnerless = (flow) => flow.protocol === "TCP" && !known(flow.pid) && !known(flow.process);
+  const processName = (flow) => {
+    if (known(flow.process)) return clean(flow.process);
+    return t(isOwnerless(flow) ? "ui.value.closed_connection" : "ui.value.unknown");
+  };
+  const serviceName = (flow) => (known(flow.service) ? clean(flow.service) : "");
 
   const updateRow = (row, flow) => {
     const name = processName(flow);
-    setText(row.open, name);
+    const service = serviceName(flow);
+    setText(row.name, name);
+    setText(row.service, service);
     setAttr(row.open, "aria-label", t("ui.table.open_details", { process: name }));
-    setAttr(row.open, "title", name);
+    setAttr(row.open, "title", isOwnerless(flow) ? t("ui.value.closed_connection_hint") : [name, service].filter(Boolean).join("\n"));
     row.open.classList.toggle("is-unknown", !known(flow.process));
     setText(row.pid, known(flow.pid) ? String(flow.pid) : "–");
     setProto(row.proto, flow.protocol);
     setAddress(row.local, flow.local_ip, flow.local_port);
-    setAddress(row.remote, flow.remote_ip, flow.remote_port);
+    setAddress(row.remote, flow.remote_ip, flow.remote_port, flow.remote_host);
     setText(row.state, flow.state);
     setText(row.bytes, known(flow.bytes) ? formatBytes(flow.bytes) : "–");
     setText(row.seen, fmt.relative.format(-ageSeconds(flow), "second"));
@@ -387,9 +400,22 @@
       return;
     }
     $("flow-table").classList.toggle("no-bytes", isSocketMode());
+    const apps = state.mode === "apps";
+    setHidden($("flow-table"), apps);
+    setHidden($("app-table"), !apps);
+    for (const button of document.querySelectorAll("[data-view]")) {
+      setAttr(button, "aria-pressed", String(button.dataset.view === state.mode));
+    }
 
     const words = fold(state.filters.q).split(/\s+/).filter(Boolean);
     const found = state.view.flows.filter((flow) => matches(flow, words)).sort(compareFlows());
+    if (apps) {
+      renderApps(found);
+      setHidden(empty, found.length > 0);
+      if (!found.length) setText(empty, t(state.view.flows.length ? "ui.flows.no_match" : "ui.flows.empty"));
+      setHidden($("flow-more"), true);
+      return;
+    }
     const shown = found.slice(0, state.rowLimit);
     const body = $("flow-rows");
     const focused = document.activeElement;
@@ -457,20 +483,334 @@
     row.tr.scrollIntoView({ block: "nearest" });
   };
 
+  /* ---------- Apps ---------- */
+
+  const appRows = new Map();
+
+  const groupByApp = (flows) => {
+    const apps = new Map();
+    for (const flow of flows) {
+      const key = `${flow.process ?? ""}\n${flow.service ?? ""}\n${isOwnerless(flow)}`;
+      let app = apps.get(key);
+      if (!app) {
+        app = { key, flow, count: 0, bytes: 0, rate: 0, hosts: new Map() };
+        apps.set(key, app);
+      }
+      app.count += 1;
+      app.bytes += flow.bytes ?? 0;
+      app.rate += flow.byte_rate ?? 0;
+      const host = flow.remote_host ?? flow.remote_ip;
+      if (known(host)) app.hosts.set(host, (app.hosts.get(host) ?? 0) + (flow.bytes ?? 1));
+    }
+    return [...apps.values()].sort((a, b) =>
+      b.bytes - a.bytes || b.count - a.count || fmt.collator.compare(a.key, b.key));
+  };
+
+  const createAppRow = (key) => {
+    const tr = el("tr");
+    const cells = ["a-process", "a-count", "a-hosts", "a-bytes", "a-rate"].map((name) => el("td", name));
+    const open = el("button", "row-open");
+    open.type = "button";
+    open.translate = false;
+    const name = el("span");
+    const service = el("span", "row-note");
+    open.append(name, service);
+    cells[0].append(open);
+    tr.append(...cells);
+    tr.addEventListener("click", () => showApp(appRows.get(key).app));
+    return { tr, open, name, service, cells, app: null };
+  };
+
+  const renderApps = (flows) => {
+    const body = $("app-rows");
+    const apps = groupByApp(flows);
+    const socket = isSocketMode();
+    $("app-table").classList.toggle("no-bytes", socket);
+    const wanted = apps.map((app) => {
+      let row = appRows.get(app.key);
+      if (!row) { row = createAppRow(app.key); appRows.set(app.key, row); }
+      row.app = app;
+      const name = processName(app.flow);
+      setText(row.name, name);
+      setText(row.service, serviceName(app.flow));
+      setAttr(row.open, "title", [name, serviceName(app.flow)].filter(Boolean).join("\n"));
+      const hosts = [...app.hosts].sort((a, b) => b[1] - a[1]).map(([host]) => clean(host));
+      setText(row.cells[1], fmt.integer.format(app.count));
+      setText(row.cells[2], hosts.slice(0, 4).join(", ") || "–");
+      setAttr(row.cells[2], "title", hosts.slice(0, 40).join("\n") || null);
+      setText(row.cells[3], formatBytes(app.bytes));
+      setText(row.cells[4], `${formatBytes(app.rate)}/s`);
+      return row.tr;
+    });
+    reconcile(body, wanted, pinnedChild(body));
+    const present = new Set(apps.map((app) => app.key));
+    for (const key of appRows.keys()) if (!present.has(key)) appRows.delete(key);
+    setText($("flow-count"), t("ui.apps.count", { count: fmt.integer.format(apps.length) }));
+  };
+
+  const setMode = (mode) => {
+    state.mode = mode;
+    renderFlows();
+    $("table-scroll").scrollTop = 0;
+    writeUrl();
+  };
+
+  // Lists the connections of one app.
+  const showApp = (app) => {
+    const { process, service } = app.flow;
+    state.filters.q = [process, service].filter(known).join(" ").slice(0, 200);
+    $("search").value = state.filters.q;
+    state.mode = "flows";
+    filtersChanged();
+    $("flows-title").focus({ preventScroll: true });
+  };
+
+  /* ---------- Traffic chart ---------- */
+
+  const CHART_SPAN_MS = 300000;
+  const CHART_HEIGHT = 92;
+  const CHART_RIGHT = 74; // room for the scale
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const chart = { points: [], width: 0, hover: null, nodes: null };
+
+  const svgNode = (tag, className) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    node.setAttribute("class", className);
+    return node;
+  };
+
+  const loadHistory = async () => {
+    try {
+      const response = await fetch("/api/history");
+      const older = (await response.json()).map((point) => ({ at: Date.parse(point.ts), value: point.bytes_per_sec }));
+      const first = chart.points[0]?.at ?? Infinity;
+      chart.points = [...older.filter((point) => point.at < first - 200), ...chart.points];
+      renderChart();
+    } catch { /* the chart fills up from now on */ }
+  };
+
+  const addPoint = (snapshot) => {
+    const at = snapshot.receivedAt;
+    chart.points.push({ at, value: snapshot.status.kpis.bytes_per_sec ?? 0 });
+    while (chart.points[0].at < at - CHART_SPAN_MS - 60000) chart.points.shift();
+  };
+
+  // 1, 2 or 5 times a power of ten, so that the scale reads well.
+  const niceMax = (value) => {
+    const base = 10 ** Math.floor(Math.log10(Math.max(value, 1000)));
+    return [1, 2, 5, 10].map((step) => step * base).find((step) => step >= value);
+  };
+
+  const createChart = () => {
+    const svg = svgNode("svg", "chart-svg");
+    svg.setAttribute("aria-hidden", "true");
+    const grid = [0, 1, 2].map(() => svgNode("line", "chart-grid"));
+    const labels = [0, 1].map(() => svgNode("text", "chart-label"));
+    const area = svgNode("path", "chart-area");
+    const line = svgNode("path", "chart-line");
+    const cross = svgNode("line", "chart-cross");
+    const dot = svgNode("circle", "chart-dot");
+    dot.setAttribute("r", "4");
+    svg.append(...grid, ...labels, area, line, cross, dot);
+    $("chart").prepend(svg);
+    chart.nodes = { svg, grid, labels, area, line, cross, dot };
+  };
+
+  const renderChart = () => {
+    if (!state.view) return;
+    if (!chart.nodes) createChart();
+    const width = $("chart").clientWidth;
+    if (!width) return;
+    const { svg, grid, labels, area, line, cross, dot } = chart.nodes;
+    const end = state.view.receivedAt;
+    const points = chart.points.filter((point) => point.at <= end && point.at >= end - CHART_SPAN_MS);
+    const plot = width - CHART_RIGHT;
+    const peak = Math.max(0, ...points.map((point) => point.value));
+    const top = niceMax(peak);
+    const x = (at) => plot - ((end - at) / CHART_SPAN_MS) * plot;
+    const y = (value) => CHART_HEIGHT - 6 - (value / top) * (CHART_HEIGHT - 18);
+
+    svg.setAttribute("viewBox", `0 0 ${width} ${CHART_HEIGHT}`);
+    [0, top / 2, top].forEach((value, i) => {
+      const at = y(value).toFixed(1);
+      for (const [name, pos] of [["x1", 0], ["x2", plot], ["y1", at], ["y2", at]]) grid[i].setAttribute(name, pos);
+      if (!i) return;
+      labels[i - 1].setAttribute("x", plot + 8);
+      labels[i - 1].setAttribute("y", Number(at) + 4);
+      setText(labels[i - 1], `${formatBytes(value)}/s`);
+    });
+    const path = points.map((point) => `${x(point.at).toFixed(1)} ${y(point.value).toFixed(1)}`).join("L");
+    line.setAttribute("d", points.length > 1 ? `M${path}` : "");
+    area.setAttribute("d", points.length > 1 ? `M${path}L${plot} ${y(0)}L${x(points[0].at).toFixed(1)} ${y(0)}Z` : "");
+
+    const now = `${formatBytes(state.view.status.kpis.bytes_per_sec ?? 0)}/s`;
+    const peakText = t("ui.traffic.peak", { value: `${formatBytes(peak)}/s` });
+    setText($("traffic-now"), now);
+    setText($("traffic-peak"), peakText);
+    setAttr($("chart"), "aria-label", `${t("ui.traffic.title")}: ${now}. ${peakText}`);
+
+    const near = chart.hover === null ? null : points.reduce((best, point) =>
+      (!best || Math.abs(x(point.at) - chart.hover) < Math.abs(x(best.at) - chart.hover) ? point : best), null);
+    const tip = $("chart-tip");
+    setHidden(tip, !near);
+    const marked = near ?? points.at(-1);
+    dot.setAttribute("cx", marked ? x(marked.at).toFixed(1) : -10);
+    dot.setAttribute("cy", marked ? y(marked.value).toFixed(1) : -10);
+    for (const [name, pos] of [["x1", near ? x(near.at) : -10], ["x2", near ? x(near.at) : -10], ["y1", 6], ["y2", CHART_HEIGHT - 6]]) cross.setAttribute(name, pos);
+    if (near) {
+      setText(tip, `${formatBytes(near.value)}/s · ${fmt.time.format(near.at)}`);
+      tip.style.left = `${Math.min(Math.max(x(near.at), tip.offsetWidth / 2), width - tip.offsetWidth / 2)}px`;
+    }
+  };
+
+  /* ---------- Packet contents ---------- */
+
+  const PACKET_LIMIT = 1000;
+  const packets = { flowId: null, list: [], rows: new Map(), selected: null, contents: null, loading: false, failed: false };
+
+  const showsEmpty = () => $("packets-all").checked;
+  const visiblePackets = () => packets.list.filter((packet) => showsEmpty() || packet.kind !== "empty");
+
+  const openPackets = () => {
+    const flow = state.selectedFlow;
+    Object.assign(packets, { flowId: flow.id, list: [], rows: new Map(), selected: null, contents: null, failed: false });
+    $("packet-list").replaceChildren();
+    const remote = flow.remote_host ?? remoteAddress(flow);
+    setText($("packets-title"), [processName(flow), remote && clean(remote)].filter(Boolean).join(" → "));
+    setAttr($("packets-pcap"), "href", `/api/pcap?id=${encodeURIComponent(flow.id)}`);
+    $("packets").showModal();
+    renderPackets();
+    loadPackets();
+  };
+
+  const loadPackets = async () => {
+    if (!$("packets").open || packets.loading) return;
+    const { flowId } = packets;
+    packets.loading = true;
+    try {
+      const after = packets.list.at(-1)?.seq ?? 0;
+      const response = await fetch(`/api/packets?id=${encodeURIComponent(flowId)}&after=${after}`);
+      // A connection that has ended is no longer known; keep what is shown.
+      const added = response.ok ? await response.json() : [];
+      if (packets.flowId !== flowId) return;
+      packets.failed = false;
+      packets.list = [...packets.list, ...added].slice(-PACKET_LIMIT);
+    } catch {
+      packets.failed = true;
+    } finally {
+      packets.loading = false;
+    }
+    if (packets.flowId !== flowId) { loadPackets(); return; }
+    if (packets.selected === null) {
+      const readable = (packet) => ["http", "text", "dns"].includes(packet.kind);
+      const first = visiblePackets().find(readable) ?? visiblePackets()[0];
+      if (first) selectPacket(first.seq);
+    }
+    renderPackets();
+  };
+
+  const selectPacket = async (seq) => {
+    packets.selected = seq;
+    renderPackets();
+    let contents;
+    try {
+      const response = await fetch(`/api/packet?seq=${seq}`);
+      contents = response.ok ? await response.json() : { seq, gone: true };
+    } catch { contents = { seq, gone: true }; }
+    if (packets.selected !== seq) return;
+    packets.contents = contents;
+    renderPacket();
+    $("packet-view").scrollTop = 0;
+  };
+
+  const createPacketRow = (packet) => {
+    const li = el("li");
+    const button = el("button", "packet");
+    button.type = "button";
+    const way = el("span", `packet-way ${packet.outgoing ? "is-out" : "is-in"}`, packet.outgoing ? "↑" : "↓");
+    way.setAttribute("aria-hidden", "true");
+    const direction = el("span", "visually-hidden");
+    const info = el("span", "packet-line mono");
+    info.translate = false;
+    const time = el("span", "packet-time");
+    const size = el("span", "packet-size");
+    button.append(way, direction, info, size, time);
+    button.addEventListener("click", () => selectPacket(packet.seq));
+    li.append(button);
+    return { li, button, direction, info, time, size };
+  };
+
+  const renderPackets = () => {
+    if (!$("packets").open) return;
+    const shown = visiblePackets();
+    const list = $("packet-list");
+    const wanted = shown.map((packet) => {
+      let row = packets.rows.get(packet.seq);
+      if (!row) { row = createPacketRow(packet); packets.rows.set(packet.seq, row); }
+      setText(row.direction, t(packet.outgoing ? "ui.packets.sent" : "ui.packets.received"));
+      setText(row.info, packet.info ? clean(packet.info) : t(`ui.packets.kind.${packet.kind}`));
+      setText(row.time, fmt.time.format(new Date(packet.ts)));
+      setText(row.size, formatBytes(packet.payload_len || packet.len));
+      setAttr(row.button, "aria-current", packet.seq === packets.selected ? "true" : null);
+      return row.li;
+    });
+    reconcile(list, wanted, pinnedChild(list));
+    const known = new Set(packets.list.map((packet) => packet.seq));
+    for (const seq of packets.rows.keys()) if (!known.has(seq)) packets.rows.delete(seq);
+    const empty = $("packets-empty");
+    setHidden(empty, shown.length > 0);
+    setText(empty, t(packets.failed ? "ui.flows.load_failed" : packets.list.length ? "ui.packets.only_empty" : "ui.packets.none"));
+    renderPacket();
+  };
+
+  const renderPacket = () => {
+    const { contents } = packets;
+    const ready = contents && contents.seq === packets.selected;
+    setHidden($("packet-view"), !ready);
+    if (!ready) return;
+    setText($("packet-info"), contents.info ? clean(contents.info) : "");
+    setText($("packet-note"), t(contents.gone ? "ui.packets.gone" : `ui.packets.note.${contents.kind}`));
+    for (const id of ["packet-text-box", "packet-content-box"]) setHidden($(id), true);
+    setHidden($("packet-header-title").parentElement, Boolean(contents.gone));
+    if (contents.gone) return;
+    const bytes = contents.hex.match(/../g) ?? [];
+    const header = bytes.slice(0, contents.payload_at);
+    const content = bytes.slice(contents.payload_at);
+    setHidden($("packet-text-box"), !known(contents.text));
+    setText($("packet-text"), contents.text ?? "");
+    setHidden($("packet-content-box"), !content.length);
+    setText($("packet-content-title"), t("ui.packets.content", { size: formatBytes(content.length) }));
+    setText($("packet-content"), hexDump(content, 16));
+    setText($("packet-header-title"), t("ui.packets.header", { size: formatBytes(header.length) }));
+    setText($("packet-header"), hexDump(header, 16));
+  };
+
+  const movePacketFocus = (event) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    const shown = visiblePackets();
+    const index = shown.findIndex((packet) => packet.seq === packets.selected);
+    const next = shown[index + step];
+    if (!step || !next) return;
+    event.preventDefault();
+    selectPacket(next.seq);
+    packets.rows.get(next.seq)?.button.focus();
+  };
+
   /* ---------- Details drawer ---------- */
 
   let returnFocus = null;
 
-  const formatHex = (hex) => {
-    const bytes = hex.trim().split(/\s+/).filter((byte) => /^[0-9a-f]{2}$/i.test(byte));
+  const formatHex = (hex) => hexDump(hex.trim().split(/\s+/).filter((byte) => /^[0-9a-f]{2}$/i.test(byte)), 8);
+
+  const hexDump = (bytes, perLine) => {
     const lines = [];
-    for (let i = 0; i < bytes.length; i += 8) {
-      const part = bytes.slice(i, i + 8);
+    for (let i = 0; i < bytes.length; i += perLine) {
+      const part = bytes.slice(i, i + perLine);
       const ascii = part.map((byte) => {
         const code = parseInt(byte, 16);
         return code > 31 && code < 127 ? String.fromCharCode(code) : ".";
       }).join("");
-      lines.push(`${i.toString(16).padStart(4, "0")}  ${part.join(" ").toLowerCase().padEnd(23)}  ${ascii}`);
+      lines.push(`${i.toString(16).padStart(4, "0")}  ${part.join(" ").toLowerCase().padEnd(perLine * 3 - 1)}  ${ascii}`);
     }
     return lines.join("\n");
   };
@@ -497,13 +837,20 @@
     setText($("d-source"), localAddress(flow));
     setValue("d-destination", remoteAddress(flow), flow.listening ? "ui.value.listening" : "ui.value.none");
     setValue("d-pid", known(flow.pid) ? String(flow.pid) : null, "ui.value.unknown");
-    setValue("d-exe", known(flow.exe_path) ? clean(flow.exe_path) : null, "ui.value.unknown");
+    setValue("d-exe", known(flow.exe_path) ? clean(flow.exe_path) : null, isOwnerless(flow) ? "ui.value.closed_connection_hint" : "ui.value.unknown");
+    setHidden($("d-host-row"), !known(flow.remote_host));
+    setText($("d-host"), clean(flow.remote_host ?? ""));
+    setHidden($("d-service-row"), !known(flow.service));
+    setText($("d-service"), serviceName(flow));
     setText($("d-first"), formatMoment(flow.first_seen));
     setText($("d-last"), formatMoment(flow.last_seen));
 
     const socket = isSocketMode();
     setHidden($("d-traffic"), socket);
+    setHidden($("open-packets"), socket || !known(flow.packets));
     setHidden($("d-unavailable"), !socket);
+    const reason = state.view.status.mode_note;
+    setText($("d-reason"), reason ? t(reason) : "");
     if (!socket) {
       setValue("d-bytes", known(flow.bytes) ? formatBytes(flow.bytes) : null, "ui.value.no_packets");
       setValue("d-rate", known(flow.byte_rate) ? `${formatBytes(flow.byte_rate)}/s` : null, "ui.value.no_packets");
@@ -699,9 +1046,11 @@
   const renderAll = () => {
     renderStatus();
     renderKpis();
+    renderChart();
     renderFlows();
     renderDrawer();
     renderAlerts();
+    renderPackets();
   };
 
   /* ---------- Live updates ---------- */
@@ -726,6 +1075,7 @@
     failures = 0;
     const first = !state.view;
     state.latest = { ...snapshot, receivedAt: Date.now() };
+    addPoint(state.latest);
     state.link = "live";
     if (state.paused && state.view) {
       renderStatus();
@@ -733,13 +1083,14 @@
       return;
     }
     showLatest();
-    if (first) restoreSelection();
+    if (first) { restoreSelection(); loadHistory(); }
   };
 
   const showLatest = () => {
     state.view = state.latest;
     renderAll();
     announceAlerts();
+    loadPackets();
   };
 
   const connect = () => {
@@ -794,6 +1145,7 @@
     const key = params.get("sort");
     if (key && Object.hasOwn(COLUMNS, key)) state.sort = { key, dir: params.get("dir") === "desc" ? "desc" : "asc" };
     wantedFlow = params.get("flow");
+    if (params.get("view") === "apps") state.mode = "apps";
     $("search").value = state.filters.q;
     for (const input of $("filters").elements.proto) input.checked = input.value === state.filters.proto;
   };
@@ -809,6 +1161,7 @@
         params.set("sort", state.sort.key);
         params.set("dir", state.sort.dir);
       }
+      if (state.mode === "apps") params.set("view", "apps");
       if (state.selectedId !== null) params.set("flow", state.selectedId);
       const query = params.toString();
       window.history.replaceState(null, "", query ? `?${query}` : window.location.pathname);
@@ -856,6 +1209,23 @@
       $("search").focus();
     });
 
+    for (const button of document.querySelectorAll("[data-view]")) {
+      button.addEventListener("click", () => setMode(button.dataset.view));
+    }
+
+    new ResizeObserver(renderChart).observe($("chart"));
+    $("chart").addEventListener("pointermove", (event) => {
+      chart.hover = event.clientX - $("chart").getBoundingClientRect().left;
+      renderChart();
+    });
+    $("chart").addEventListener("pointerleave", () => { chart.hover = null; renderChart(); });
+
+    $("open-packets").addEventListener("click", openPackets);
+    $("packets-close").addEventListener("click", () => $("packets").close());
+    $("packets-all").addEventListener("change", renderPackets);
+    $("packet-list").addEventListener("keydown", movePacketFocus);
+    $("packets").addEventListener("click", (event) => { if (event.target === $("packets")) $("packets").close(); });
+
     const body = $("flow-rows");
     body.addEventListener("click", (event) => {
       const row = event.target.closest("tr");
@@ -884,7 +1254,7 @@
     $("drawer-close").addEventListener("click", closeDrawer);
     $("scrim").addEventListener("click", closeDrawer);
     document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || $("packets").open) return;
       if (event.target === $("search") && $("search").value) return; // the field clears itself first
       closeDrawer();
     });

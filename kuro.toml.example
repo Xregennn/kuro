@@ -21,6 +21,11 @@ promiscuous = false
 retention_secs = 60
 # Maximum number of flows kept in memory.
 max_flows = 2000
+# Also capture connections between programs on this computer.
+loopback = true
+# Memory for packet contents in MB, from 0 to 4096. The oldest packets are dropped
+# first. Contents are never written to disk. 0 keeps none.
+packet_memory_mb = 64
 
 [daemon]
 # Time between updates in milliseconds. Minimum 250.

@@ -77,10 +77,25 @@
       </dl>
     </section>
 
+    <section class="panel traffic" aria-labelledby="traffic-title" data-behind>
+      <div class="traffic-text">
+        <h2 id="traffic-title" data-i18n="ui.traffic.title">Traffic</h2>
+        <p class="traffic-now mono" id="traffic-now">–</p>
+        <p class="traffic-peak" id="traffic-peak"></p>
+      </div>
+      <div class="chart" id="chart" role="img">
+        <div class="chart-tip" id="chart-tip" hidden></div>
+      </div>
+    </section>
+
     <div class="workspace" id="workspace">
       <section class="panel flows" aria-labelledby="flows-title" data-behind>
         <div class="panel-head">
           <h2 id="flows-title" tabindex="-1" data-i18n="ui.flows.title">Connections</h2>
+          <div class="segmented segmented-small" role="group" aria-label="View" data-i18n-aria-label="ui.view.label">
+            <button type="button" class="segment" data-view="flows" aria-pressed="true" data-i18n="ui.view.flows">Connections</button>
+            <button type="button" class="segment" data-view="apps" aria-pressed="false" data-i18n="ui.view.apps">Apps</button>
+          </div>
           <p class="panel-meta" id="flow-count"></p>
         </div>
         <form class="filters" id="filters" role="search" aria-label="Filter connections" data-i18n-aria-label="ui.filter.label">
@@ -120,6 +135,18 @@
             </thead>
             <tbody id="flow-rows"></tbody>
           </table>
+          <table id="app-table" class="app-table" aria-labelledby="flows-title" hidden>
+            <thead>
+              <tr>
+                <th scope="col" class="a-process" data-i18n="ui.table.process">Process</th>
+                <th scope="col" class="a-count" data-i18n="ui.apps.connections">Connections</th>
+                <th scope="col" class="a-hosts" data-i18n="ui.apps.hosts">Talks to</th>
+                <th scope="col" class="a-bytes" data-i18n="ui.table.bytes">Bytes</th>
+                <th scope="col" class="a-rate" data-i18n="ui.drawer.byte_rate">Transfer rate</th>
+              </tr>
+            </thead>
+            <tbody id="app-rows"></tbody>
+          </table>
           <p class="empty" id="flow-empty" data-i18n="ui.flows.loading">Loading connections…</p>
           <div class="more" id="flow-more" hidden><button type="button" class="button"></button></div>
         </div>
@@ -144,10 +171,13 @@
             <div class="detail detail-third"><dt data-i18n="ui.drawer.state">State</dt><dd id="d-state" class="mono" translate="no"></dd></div>
             <div class="detail"><dt data-i18n="ui.drawer.source">Source</dt><dd id="d-source" class="mono" translate="no"></dd></div>
             <div class="detail"><dt data-i18n="ui.drawer.destination">Destination</dt><dd id="d-destination" class="mono" translate="no"></dd></div>
+            <div class="detail" id="d-host-row"><dt data-i18n="ui.drawer.host">Server name</dt><dd id="d-host" class="mono" translate="no"></dd></div>
+            <div class="detail" id="d-service-row"><dt data-i18n="ui.drawer.service">Windows service</dt><dd id="d-service" translate="no"></dd></div>
             <div class="detail"><dt data-i18n="ui.drawer.executable">Executable</dt><dd id="d-exe" class="mono" translate="no"></dd></div>
             <div class="detail detail-half"><dt data-i18n="ui.drawer.first_seen">First seen</dt><dd id="d-first" class="num"></dd></div>
             <div class="detail detail-half"><dt data-i18n="ui.drawer.last_seen">Last seen</dt><dd id="d-last" class="num"></dd></div>
           </dl>
+          <button type="button" class="button button-primary" id="open-packets" data-i18n="ui.packets.open">View packet contents</button>
           <dl class="details" id="d-traffic">
             <div class="detail detail-half"><dt data-i18n="ui.drawer.bytes">Bytes</dt><dd id="d-bytes" class="num"></dd></div>
             <div class="detail detail-half"><dt data-i18n="ui.drawer.byte_rate">Transfer rate</dt><dd id="d-rate" class="num"></dd></div>
@@ -158,6 +188,7 @@
           <div class="unavailable" id="d-unavailable" hidden>
             <h3 data-i18n="ui.drawer.unavailable">Not available in socket mode</h3>
             <p data-i18n="ui.drawer.unavailable_hint"></p>
+            <p id="d-reason"></p>
           </div>
         </div>
         <div class="drawer-foot" role="group" aria-labelledby="drawer-export-label">
@@ -184,6 +215,43 @@
       <div class="more" id="alert-more" hidden><button type="button" class="button"></button></div>
     </section>
   </main>
+
+  <dialog class="packets" id="packets" aria-labelledby="packets-title">
+    <div class="packets-head">
+      <div class="drawer-heading">
+        <p class="drawer-kicker" data-i18n="ui.packets.title">Packet contents</p>
+        <h2 id="packets-title" translate="no"></h2>
+      </div>
+      <label class="check"><input type="checkbox" id="packets-all"><span data-i18n="ui.packets.show_empty">Show packets without content</span></label>
+      <a class="button" id="packets-pcap" download data-i18n="ui.packets.download">Download for Wireshark (.pcap)</a>
+      <button type="button" class="button button-icon" id="packets-close" aria-label="Close packet contents" data-i18n-aria-label="ui.packets.close">
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+    <div class="packets-body">
+      <div class="packet-side">
+        <ul class="packet-list" id="packet-list"></ul>
+        <p class="empty" id="packets-empty"></p>
+      </div>
+      <div class="packet-view" id="packet-view">
+        <p class="packet-info mono" id="packet-info" translate="no"></p>
+        <p class="packet-note" id="packet-note"></p>
+        <div id="packet-text-box">
+          <h3 data-i18n="ui.packets.text">Text</h3>
+          <pre class="dump dump-text" id="packet-text" tabindex="0" translate="no"></pre>
+        </div>
+        <div id="packet-content-box">
+          <h3 id="packet-content-title"></h3>
+          <pre class="dump" id="packet-content" tabindex="0" translate="no"></pre>
+        </div>
+        <div>
+          <h3 id="packet-header-title"></h3>
+          <pre class="dump dump-quiet" id="packet-header" tabindex="0" translate="no"></pre>
+        </div>
+      </div>
+    </div>
+    <p class="packets-foot" data-i18n="ui.packets.privacy"></p>
+  </dialog>
 
   <footer class="footer" data-behind>
     <p data-i18n="ui.footer.local">Everything stays on this computer.</p>

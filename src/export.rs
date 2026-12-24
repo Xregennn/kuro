@@ -13,7 +13,7 @@ use crate::i18n::LocalizedError;
 use crate::mapper::Flow;
 use crate::rules::Alert;
 
-const FLOW_COLUMNS: [&str; 18] = [
+const FLOW_COLUMNS: [&str; 20] = [
     "id",
     "protocol",
     "local_ip",
@@ -25,6 +25,8 @@ const FLOW_COLUMNS: [&str; 18] = [
     "pid",
     "process",
     "exe_path",
+    "service",
+    "remote_host",
     "packets",
     "bytes",
     "byte_rate",
@@ -55,6 +57,8 @@ pub fn flows_to_csv(flows: &[Flow]) -> Result<Vec<u8>> {
             number(flow.pid),
             optional_cell(&flow.process),
             optional_cell(&flow.exe_path),
+            optional_cell(&flow.service),
+            optional_cell(&flow.remote_host),
             number(flow.packets),
             number(flow.bytes),
             number(flow.byte_rate),
@@ -218,6 +222,8 @@ mod tests {
             pid: Some(7),
             process: Some(process.into()),
             exe_path: None,
+            service: None,
+            remote_host: None,
             packets: Some(2),
             bytes: Some(150),
             byte_rate: None,
@@ -235,9 +241,9 @@ mod tests {
         assert_eq!(reader.headers().unwrap(), &FLOW_COLUMNS[..]);
         let row = reader.records().next().unwrap().unwrap();
         assert_eq!(&row[9], "odd, \"name\"\n.exe");
-        assert_eq!(&row[14], "'=cmd.example");
-        assert_eq!(&row[13], "", "missing values stay empty");
-        assert_eq!(&row[16], "2023-11-14T22:13:20.123Z");
+        assert_eq!(&row[16], "'=cmd.example");
+        assert_eq!(&row[15], "", "missing values stay empty");
+        assert_eq!(&row[18], "2023-11-14T22:13:20.123Z");
         for text in ["+1", "-1", "@a", "\tx", "\rx"] {
             assert!(cell(text).starts_with('\''));
         }

@@ -46,6 +46,10 @@ pub struct CaptureConfig {
     pub promiscuous: bool,
     pub retention_secs: u64,
     pub max_flows: usize,
+    /// Also capture connections between programs on this computer.
+    pub loopback: bool,
+    /// Memory for packet contents; 0 keeps none.
+    pub packet_memory_mb: u64,
 }
 
 impl Default for CaptureConfig {
@@ -57,6 +61,8 @@ impl Default for CaptureConfig {
             promiscuous: false,
             retention_secs: 60,
             max_flows: 2_000,
+            loopback: true,
+            packet_memory_mb: 64,
         }
     }
 }
@@ -465,6 +471,12 @@ impl Config {
                 self.daemon.interval_ms,
                 250,
                 3_600_000,
+            ),
+            (
+                "capture.packet_memory_mb",
+                self.capture.packet_memory_mb,
+                0,
+                4_096,
             ),
             ("daemon.max_log_mb", self.daemon.max_log_mb, 1, 1_048_576),
             ("web.port", u64::from(self.web.port), 1, 65_535),

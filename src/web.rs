@@ -1,10 +1,11 @@
 //! Local dashboard: embedded assets, a read-only JSON API and the WebSocket.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::io::ErrorKind;
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
@@ -15,17 +16,19 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use chrono::Utc;
-use serde::Serialize;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::timeout;
 use tower_http::services::ServeDir;
 
+use crate::capture::{Protocol, SharedStore, Transport};
 use crate::config::Config;
 use crate::daemon::Snapshot;
 use crate::export;
 use crate::i18n::{self, Lang, LocalizedError};
+use crate::packets::{self, Kind, PacketStore, StoredPacket};
 
 const INDEX: &str = include_str!("../web/index.html");
 const STYLES: &str = include_str!("../web/styles.css");
@@ -36,6 +39,10 @@ const CSS: &str = "text/css; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
 const JSON: &str = "application/json";
 const CSV: &str = "text/csv; charset=utf-8";
+const PCAP: &str = "application/vnd.tcpdump.pcap";
+
+/// Packets listed per request.
+const MAX_PACKET_ROWS: usize = 500;
 
 const SECURITY_HEADERS: [(HeaderName, &str); 4] = [
     (
@@ -61,6 +68,7 @@ const MAX_INCOMING: usize = 4096;
 #[derive(Clone)]
 struct App {
     rx: watch::Receiver<Arc<Snapshot>>,
+    store: SharedStore,
     stop: watch::Receiver<bool>,
 }
 
@@ -91,12 +99,13 @@ pub async fn serve(
     cfg: Arc<Config>,
     listener: TcpListener,
     rx: watch::Receiver<Arc<Snapshot>>,
+    store: SharedStore,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let (stop_tx, stop) = watch::channel(false);
     let mut stopped = stop.clone();
     let mut graceful = stop.clone();
-    let app = router(&cfg, App { rx, stop });
+    let app = router(&cfg, App { rx, store, stop });
     tokio::spawn(async move {
         shutdown.await;
         stop_tx.send_replace(true);
@@ -129,7 +138,14 @@ fn router(cfg: &Config, app: App) -> Router {
             "/api/alerts",
             get(async |State(app): State<App>| json(&app.snapshot().alerts)),
         )
+        .route(
+            "/api/history",
+            get(async |State(app): State<App>| json(&*app.snapshot().history)),
+        )
         .route("/api/export", get(export_data))
+        .route("/api/packets", get(list_packets))
+        .route("/api/packet", get(show_packet))
+        .route("/api/pcap", get(download_packets))
         .route("/ws", get(websocket));
     let router = if cfg.web.assets_dir.is_empty() {
         router
@@ -304,6 +320,143 @@ async fn export_data(
     (headers, data).into_response()
 }
 
+#[derive(Deserialize)]
+struct PacketQuery {
+    /// Flow identifier.
+    id: String,
+    /// Only packets with a higher number.
+    #[serde(default)]
+    after: u64,
+}
+
+#[derive(Serialize)]
+struct PacketRow {
+    seq: u64,
+    ts: DateTime<Utc>,
+    outgoing: bool,
+    len: u32,
+    payload_len: usize,
+    kind: Kind,
+    info: String,
+}
+
+impl PacketRow {
+    fn new(packet: &StoredPacket, outgoing: bool) -> Self {
+        let (kind, info) = packets::describe(packet);
+        Self {
+            seq: packet.seq,
+            ts: packet.ts,
+            outgoing,
+            len: packet.len,
+            payload_len: packet.payload().len(),
+            kind,
+            info,
+        }
+    }
+}
+
+/// Passes on the stored packets of a flow, newest first, or answers 404.
+fn with_packets<T>(
+    app: &App,
+    id: &str,
+    read: impl FnOnce(&mut dyn Iterator<Item = (&StoredPacket, bool)>) -> T,
+) -> Result<T, StatusCode> {
+    let snapshot = app.snapshot();
+    let flow = snapshot.flows.iter().find(|flow| flow.id == id);
+    let flow = flow.ok_or(StatusCode::NOT_FOUND)?;
+    let address = |ip: &str, port| Some(SocketAddr::new(ip.parse().ok()?, port));
+    let local = address(&flow.local_ip, flow.local_port).ok_or(StatusCode::NOT_FOUND)?;
+    let remote = match (&flow.remote_ip, flow.remote_port) {
+        (Some(ip), Some(port)) => address(ip, port),
+        _ => None,
+    };
+    let store = lock(&app.store);
+    // DNS runs over both; a flow uses one of them.
+    let transports = match flow.protocol {
+        Protocol::Tcp => [Some(Transport::Tcp), None],
+        Protocol::Udp => [Some(Transport::Udp), None],
+        Protocol::Dns => [Some(Transport::Udp), Some(Transport::Tcp)],
+    };
+    let mut packets = (transports.into_iter().flatten())
+        .flat_map(|transport| store.of_flow(transport, local, remote));
+    Ok(read(&mut packets))
+}
+
+fn lock(store: &SharedStore) -> MutexGuard<'_, PacketStore> {
+    store.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The most recent packets of a flow, oldest first.
+async fn list_packets(State(app): State<App>, Query(query): Query<PacketQuery>) -> Response {
+    let rows = with_packets(&app, &query.id, |packets| {
+        let mut rows: Vec<_> = packets
+            .take_while(|(packet, _)| packet.seq > query.after)
+            .take(MAX_PACKET_ROWS)
+            .map(|(packet, outgoing)| PacketRow::new(packet, outgoing))
+            .collect();
+        rows.reverse();
+        rows
+    });
+    rows.map_or_else(IntoResponse::into_response, |rows| json(&rows))
+}
+
+#[derive(Deserialize)]
+struct SeqQuery {
+    seq: u64,
+}
+
+#[derive(Serialize)]
+struct PacketContents {
+    seq: u64,
+    kind: Kind,
+    info: String,
+    /// Length on the wire; longer than the data if the packet was cut.
+    len: u32,
+    /// Bytes of IP and transport header at the start of `hex`.
+    payload_at: usize,
+    hex: String,
+    text: Option<String>,
+}
+
+/// The contents of one packet.
+async fn show_packet(State(app): State<App>, Query(query): Query<SeqQuery>) -> Response {
+    let Some(packet) = lock(&app.store).get(query.seq).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (kind, info) = packets::describe(&packet);
+    let mut hex = String::with_capacity(packet.data.len() * 2);
+    for byte in &packet.data {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    json(&PacketContents {
+        seq: packet.seq,
+        kind,
+        info,
+        len: packet.len,
+        payload_at: packet.payload_at,
+        hex,
+        text: packets::readable_text(&packet),
+    })
+}
+
+/// The stored packets of a flow as a capture file for Wireshark.
+async fn download_packets(State(app): State<App>, Query(query): Query<PacketQuery>) -> Response {
+    let file = with_packets(&app, &query.id, |packets| {
+        let mut found: Vec<_> = packets.map(|(packet, _)| packet).collect();
+        found.reverse();
+        packets::to_pcap(found.into_iter())
+    });
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let disposition = format!("attachment; filename=\"kuro-{stamp}.pcap\"");
+    let headers = [
+        (header::CONTENT_TYPE, PCAP.to_owned()),
+        (header::CONTENT_DISPOSITION, disposition),
+    ];
+    file.map_or_else(IntoResponse::into_response, |file| {
+        (headers, file).into_response()
+    })
+}
+
 async fn websocket(
     State(app): State<App>,
     headers: HeaderMap,
@@ -367,7 +520,7 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
-    use crate::capture::{CaptureMode, Protocol};
+    use crate::capture::CaptureMode;
     use crate::daemon::{Kpis, Status};
     use crate::mapper::Flow;
 
@@ -396,6 +549,8 @@ mod tests {
                 pid: Some(1),
                 process: Some("app.exe".into()),
                 exe_path: None,
+                service: None,
+                remote_host: None,
                 packets: None,
                 bytes: None,
                 byte_rate: None,
@@ -405,7 +560,26 @@ mod tests {
                 last_seen: now,
             }],
             alerts: Vec::new(),
+            history: Arc::default(),
         }
+    }
+
+    fn store() -> SharedStore {
+        let mut store = PacketStore::new(1 << 20);
+        for (from, payload) in [(1024, "GET /hello HTTP/1.1\r\n\r\n"), (9, "other")] {
+            store.push(StoredPacket {
+                seq: 0,
+                ts: Utc::now(),
+                transport: Transport::Tcp,
+                src: SocketAddr::from(([198, 51, 100, 7], from)),
+                dst: SocketAddr::from(([192, 0, 2, 1], if from == 9 { 81 } else { 80 })),
+                len: 40,
+                flags: 0,
+                payload_at: 0,
+                data: payload.as_bytes().into(),
+            });
+        }
+        Arc::new(std::sync::Mutex::new(store))
     }
 
     struct Server {
@@ -423,7 +597,7 @@ mod tests {
         let (tx, rx) = watch::channel(Arc::new(snapshot()));
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let shutdown = async { drop(stopped.await) };
-        let task = tokio::spawn(serve(Arc::new(cfg), listener, rx, shutdown));
+        let task = tokio::spawn(serve(Arc::new(cfg), listener, rx, store(), shutdown));
         Server {
             port,
             stop,
@@ -585,6 +759,38 @@ mod tests {
             assert!(
                 response.contains(&format!(" {status} ")),
                 "{query}: {response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn packet_contents_are_served_per_flow() {
+        let server = start().await;
+        let id = "id=TCP%7C192.0.2.1%3A80%7C*";
+        let list = server.get(&format!("/api/packets?{id}")).await;
+        assert!(list.contains("\"info\":\"GET /hello HTTP/1.1\""), "{list}");
+        assert!(list.contains("\"outgoing\":false") && !list.contains("other"));
+        assert!(
+            server
+                .get(&format!("/api/packets?{id}&after=1"))
+                .await
+                .ends_with("[]")
+        );
+        let packet = server.get("/api/packet?seq=1").await;
+        assert!(packet.contains("\"hex\":\"474554202f") && packet.contains("\"text\":\"GET"));
+        let file = server.get(&format!("/api/pcap?{id}")).await;
+        assert!(file.contains(".pcap\"") && file.contains("GET /hello") && !file.contains("other"));
+        for (path, status) in [
+            ("/api/packets?id=nope", 404),
+            ("/api/packets", 400),
+            ("/api/pcap?id=nope", 404),
+            ("/api/packet?seq=99", 404),
+            ("/api/packet?seq=x", 400),
+        ] {
+            let response = server.get(path).await;
+            assert!(
+                response.contains(&format!(" {status} ")),
+                "{path}: {response}"
             );
         }
     }

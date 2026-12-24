@@ -11,6 +11,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use crate::capture::{
     DNS_PORT, PacketBatch, PacketKey, PacketStats, Protocol, SocketEntry, Transport,
 };
+use crate::owners::{self, SocketIndex};
 
 /// State of a flow whose socket is gone.
 const CLOSED: &str = "CLOSED";
@@ -34,6 +35,10 @@ pub struct Flow {
     pub pid: Option<u32>,
     pub process: Option<String>,
     pub exe_path: Option<String>,
+    /// Windows services in the process, which tell `svchost.exe` processes apart.
+    pub service: Option<String>,
+    /// Name of the remote computer, learned from DNS, TLS or HTTP traffic.
+    pub remote_host: Option<String>,
     /// `None` until a packet of this flow is captured; always in socket mode.
     pub packets: Option<u64>,
     pub bytes: Option<u64>,
@@ -49,6 +54,7 @@ pub struct Flow {
 pub struct ProcessInfo {
     pub name: Option<String>,
     pub exe_path: Option<String>,
+    pub service: Option<String>,
 }
 
 /// Looks up processes, asking the system only about PIDs it has not seen.
@@ -57,14 +63,16 @@ pub struct ProcessCache {
     known: HashMap<u32, ProcessInfo>,
 }
 
-impl ProcessCache {
-    pub fn new() -> Self {
+impl Default for ProcessCache {
+    fn default() -> Self {
         Self {
             system: System::new().ok(),
             known: HashMap::new(),
         }
     }
+}
 
+impl ProcessCache {
     /// Makes the cache match the PIDs in use. Dropping the others means that a
     /// recycled PID is looked up again.
     pub fn refresh(&mut self, pids: &HashSet<u32>) {
@@ -82,12 +90,18 @@ impl ProcessCache {
             true,
             ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
         );
+        let mut services = None;
         for pid in new {
             // A process that is already gone is retried on the next tick.
             if let Some(process) = system.process(pid) {
+                let name = process.name().to_string_lossy().into_owned();
+                let service = name
+                    .eq_ignore_ascii_case("svchost.exe")
+                    .then(|| services.get_or_insert_with(owners::services))
+                    .and_then(|services| services.get(&pid.as_u32()).cloned());
                 let info = ProcessInfo {
-                    name: Some(process.name().to_string_lossy().into_owned())
-                        .filter(|name| !name.is_empty()),
+                    service,
+                    name: Some(name).filter(|name| !name.is_empty()),
                     exe_path: process.exe().map(|path| path.display().to_string()),
                 };
                 self.known.insert(pid.as_u32(), info);
@@ -123,6 +137,8 @@ pub struct Observation<'a> {
     /// `None` in socket mode.
     pub packets: Option<PacketBatch>,
     pub processes: &'a HashMap<u32, ProcessInfo>,
+    /// Owners of sockets that were open recently.
+    pub recent: &'a SocketIndex,
     /// Addresses of this computer.
     pub local_addresses: &'a HashSet<IpAddr>,
 }
@@ -141,7 +157,8 @@ struct Entry {
     more_queries: Vec<String>,
 }
 
-type SocketIndex = HashMap<(Transport, SocketAddr), Vec<u32>>;
+/// Names remembered for remote addresses.
+const MAX_HOSTS: usize = 20_000;
 
 /// Keeps the flow table.
 pub struct Mapper {
@@ -151,6 +168,8 @@ pub struct Mapper {
     /// Local sockets of the previous tick, to attribute packets of sockets
     /// that closed before the table was read.
     previous_sockets: SocketIndex,
+    /// Names of remote addresses, from DNS answers.
+    hosts: HashMap<IpAddr, String>,
 }
 
 impl Mapper {
@@ -160,6 +179,7 @@ impl Mapper {
             max_flows,
             entries: HashMap::new(),
             previous_sockets: SocketIndex::new(),
+            hosts: HashMap::new(),
         }
     }
 
@@ -185,6 +205,11 @@ impl Mapper {
         self.merge_sockets(&observation);
         match &observation.packets {
             Some(batch) => {
+                if self.hosts.len() + batch.hosts.len() > MAX_HOSTS {
+                    self.hosts.clear();
+                }
+                let hosts = batch.hosts.iter().map(|(ip, name)| (*ip, name.clone()));
+                self.hosts.extend(hosts);
                 for (key, stats) in &batch.flows {
                     self.merge_packets(key, stats, &index, &observation);
                 }
@@ -206,6 +231,11 @@ impl Mapper {
             let flow = &mut entry.flow;
             if flow.bytes.is_some() && seconds > 0.0 {
                 flow.byte_rate = Some(entry.tick_bytes as f64 / seconds);
+            }
+            if flow.remote_host.is_none()
+                && let Some(ip) = flow.remote_ip.as_ref().and_then(|ip| ip.parse().ok())
+            {
+                flow.remote_host = self.hosts.get(&ip).cloned();
             }
             // A UDP conversation stays open as long as its socket does.
             let socket_open = entry.in_table
@@ -278,6 +308,13 @@ impl Mapper {
         entry.flow.listening = socket.remote.is_none();
         entry.flow.state.clone_from(&socket.state);
         entry.flow.set_process(socket.pid, observation.processes);
+        if entry.flow.pid.is_none() {
+            // The system forgets the owner once a connection is closing.
+            let owners = socket_pids_for(observation.recent, socket.transport, socket.local);
+            entry
+                .flow
+                .set_owners(owners.unwrap_or_default(), observation.processes);
+        }
     }
 
     fn merge_packets(
@@ -342,6 +379,10 @@ impl Mapper {
             *flow.bytes.get_or_insert(0) += stats.bytes;
             flow.last_seen = flow.last_seen.max(stats.last_ts.min(observation.now));
             flow.hex_preview = Some(stats.hex_preview.clone());
+            // The client names the server, so only its own packets count.
+            if key.src == local && stats.host.is_some() {
+                flow.remote_host.clone_from(&stats.host);
+            }
             if let Some((last, others)) = stats.dns_queries.split_last() {
                 flow.dns_query = Some(last.clone());
                 entry.more_queries.extend_from_slice(others);
@@ -353,11 +394,9 @@ impl Mapper {
                     "OPEN".clone_into(&mut flow.state);
                 }
                 let owners = owners
-                    .or_else(|| socket_pids_for(&self.previous_sockets, key.transport, local));
-                // Several processes can share a port; then the owner is unknown.
-                if let Some(&[pid]) = owners {
-                    flow.set_process(Some(pid), observation.processes);
-                }
+                    .or_else(|| socket_pids_for(&self.previous_sockets, key.transport, local))
+                    .or_else(|| socket_pids_for(observation.recent, key.transport, local));
+                flow.set_owners(owners.unwrap_or_default(), observation.processes);
             }
         }
     }
@@ -457,11 +496,28 @@ impl Flow {
         if self.pid != Some(pid) {
             self.process = None;
             self.exe_path = None;
+            self.service = None;
         }
         self.pid = Some(pid);
         if let Some(info) = processes.get(&pid) {
             self.process.clone_from(&info.name);
             self.exe_path.clone_from(&info.exe_path);
+            self.service.clone_from(&info.service);
+        }
+    }
+
+    /// Sets the owner of a socket that several processes may share. Which of
+    /// them a packet belongs to is then unknown, so all are named.
+    fn set_owners(&mut self, pids: &[u32], processes: &HashMap<u32, ProcessInfo>) {
+        if let &[pid] = pids {
+            self.set_process(Some(pid), processes);
+        } else if self.pid.is_none() {
+            let names: BTreeSet<&str> = (pids.iter())
+                .filter_map(|pid| processes.get(pid)?.name.as_deref())
+                .collect();
+            if !names.is_empty() {
+                self.process = Some(names.into_iter().collect::<Vec<_>>().join(", "));
+            }
         }
     }
 }
@@ -485,6 +541,8 @@ fn new_flow(
         pid: None,
         process: None,
         exe_path: None,
+        service: None,
+        remote_host: None,
         packets: None,
         bytes: None,
         byte_rate: None,
@@ -616,6 +674,7 @@ mod tests {
             last_ts: Utc::now(),
             dns_queries: queries.iter().map(|&name| name.to_owned()).collect(),
             hex_preview: "45 00".to_owned(),
+            host: None,
         };
         (key, stats)
     }
@@ -631,6 +690,7 @@ mod tests {
                 let info = ProcessInfo {
                     name: Some(name.to_owned()),
                     exe_path: Some(format!("/opt/{name}")),
+                    service: None,
                 };
                 (pid, info)
             })
@@ -642,8 +702,10 @@ mod tests {
             packets: packets.map(|flows| PacketBatch {
                 total_packets: 0,
                 flows: flows.into_iter().collect(),
+                ..PacketBatch::default()
             }),
             processes: &processes,
+            recent: &SocketIndex::new(),
             local_addresses: &[addr(LOCAL).ip()].into(),
         });
     }

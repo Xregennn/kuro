@@ -2,7 +2,14 @@
 
 KURO shows which processes on your computer are using the network. It collects connections, listening ports and alerts in the background and presents them in a dashboard at `http://127.0.0.1:8787`. It runs entirely on your machine.
 
-- Maps each connection to its process, PID, executable, state and port
+[![KURO in action: live connections, traffic per app, packet contents and alerts](docs/kuro.webp)](docs/kuro.mp4)
+
+<sub>Demo with made-up data. Select it to open the full-quality video.</sub>
+
+- Maps each connection to its process, Windows service, PID, executable, state and port
+- Shows the names of remote servers, learned from DNS, TLS and HTTP traffic
+- Opens any connection down to its packets: text, hex and headers, with a `.pcap` download for Wireshark
+- Charts traffic live and groups it by app
 - Lists locked ports: ports held by a process that is listening on or bound to them
 - Raises alerts from rules you configure: external addresses, high transfer rates, watched ports and unusual DNS queries
 - Keeps a local JSONL history and exports to JSON or CSV
@@ -17,12 +24,12 @@ The terminal is for setup and starting. Everyday use happens in the browser.
 | Operating system | Windows 10 (64-bit) | Windows 11 (64-bit) |
 | Memory | 4 GB | 8 GB |
 | Free disk space | 2 GB for building | 4 GB, with room for logs and exports |
-| Build tools | Current stable Rust, MSVC C++ build tools | The same, plus the Npcap SDK for packet capture |
-| Capture driver | None (socket mode) | Npcap runtime (packet capture) |
+| Build tools | Current stable Rust, MSVC C++ build tools | The same |
+| Capture driver | None (socket mode) | [Npcap](https://npcap.com/#download) (packet capture) |
 | Privileges | Standard user | Administrator, if Npcap is restricted to administrators or you want details of protected processes |
 | Browser | A current version of Edge, Chrome or Firefox | The same |
 
-KURO is developed for Windows first. The code is written to be portable to Linux and macOS, where packet capture uses libpcap instead of Npcap.
+KURO is developed for Windows first. The code is written to be portable to Linux and macOS, where packet capture uses libpcap and needs its headers at build time. Those platforms are untested.
 
 ## Quick start
 
@@ -33,6 +40,8 @@ cargo build --release
 .\target\release\kuro.exe setup
 .\target\release\kuro.exe
 ```
+
+To see packet contents, install [Npcap](https://npcap.com/#download) first. KURO finds it at startup.
 
 Then open <http://127.0.0.1:8787>. Press Ctrl+C in the terminal to stop.
 
@@ -56,30 +65,32 @@ You can also export from the dashboard, including a single connection from its d
 
 ## Capture modes
 
-| | Socket mode | Packet capture |
+KURO captures packets when Npcap is installed and uses socket mode otherwise. You do not need the Npcap SDK or a special build.
+
+| | Packet capture | Socket mode |
 |---|---|---|
-| Build | Default | `--features pcap` |
-| Needs Npcap | No | Yes |
+| Needs Npcap | Yes | No |
 | Processes, ports, connection states | Yes | Yes |
-| Bytes and packets per flow | No | Yes |
-| DNS names | No | Yes |
-| Hex preview | No | Yes |
-| High transfer rate and DNS rules | Inactive | Active |
+| Total traffic chart | Yes | Yes |
+| Bytes and packets per connection | Yes | No |
+| Server names and DNS queries | Yes | No |
+| Packet contents and `.pcap` download | Yes | No |
+| High transfer rate and DNS rules | Active | Inactive |
 
-**Socket mode** is what the default build uses. It reads the operating system's connection table and works without Npcap or administrator rights. It has no per-flow bytes, DNS names or hex previews, and KURO shows those fields as unavailable. Connections that open and close between two updates can be missed. The overall packet rate comes from the network interface counters.
+**Packet capture** covers the main network interface and, on Windows, connections between programs on the same computer. If the interface cannot be opened, KURO falls back to socket mode and the dashboard states the reason.
 
-**Packet capture** needs two things on Windows:
+**Socket mode** reads the operating system's connection table and works without a driver or administrator rights. Its traffic totals come from the network interface counters.
 
-1. At build time, the [Npcap SDK](https://npcap.com/#download), with its `Lib\x64` directory on `LIB`:
+To build without capture support, use `cargo build --release --no-default-features`.
 
-   ```powershell
-   $env:LIB = "C:\npcap-sdk\Lib\x64;$env:LIB"
-   cargo build --release --features pcap
-   ```
+### What you can read in a packet
 
-2. At run time, the Npcap runtime from the same page.
+- **Unencrypted traffic**, such as HTTP and DNS, is shown as text.
+- **Encrypted traffic**, such as HTTPS, stays encrypted. KURO shows the server name and the raw bytes, but it cannot read the content and does not try to break the encryption.
 
-If the runtime is missing or the interface cannot be opened, KURO falls back to socket mode automatically and the dashboard states the reason.
+### Connections without a process
+
+Very short connections can end before the system reports who opened them. KURO checks the owner as soon as it sees the first packet and remembers it for a minute, so few are missed. A TCP connection that was already closing when KURO started has no owner any more and is listed as a closed connection.
 
 ## Configuration
 
@@ -88,7 +99,7 @@ If the runtime is missing or the interface cannot be opened, KURO falls back to 
 | Section | Controls |
 |---|---|
 | `language` | Interface language |
-| `[capture]` | Mode, interface, retention and flow limit |
+| `[capture]` | Mode, interface, retention, flow limit and memory for packet contents |
 | `[daemon]` | Update interval, log path and log size |
 | `[web]` | Loopback address, port and optional asset directory |
 | `[rules]` | Alert cooldown, plus one subsection per rule |
@@ -112,16 +123,17 @@ The dashboard has its own language switcher. Translations live in `locales/`, an
 - **Request checks.** Requests with a foreign `Host` header and WebSocket connections from a foreign `Origin` are refused, which guards against DNS rebinding and other websites reading your data.
 - **Read-only API.** The HTTP interface accepts only `GET` and cannot change settings or connections.
 - **No telemetry.** KURO makes no external requests. The dashboard loads no fonts, scripts or images from elsewhere.
+- **Packet contents stay in memory.** They are never written to the log, the oldest are dropped at 64 MB, and all are gone when KURO stops. Set `packet_memory_mb = 0` to keep none. A `.pcap` file is only created when you download it, and it can contain passwords from unencrypted traffic.
 - **Local files.** History is stored unencrypted in `kuro.jsonl`. The log and exports contain process names and IP addresses, so review them before sharing.
 
-There is no login: any program running on your computer can read the dashboard while KURO is running. Capture traffic only on networks where you are allowed to.
+There is no login: any program running on your computer can read the dashboard, including packet contents, while KURO is running. Capture traffic only on networks where you are allowed to.
 
 ## Project layout
 
 ```text
 kuro/
 ├── Cargo.toml
-├── build.rs              Delay-loads the Npcap library on Windows
+├── docs/                 Demo video
 ├── kuro.toml.example     Documented default configuration
 ├── locales/              en.json, tr.json, de.json
 ├── src/
@@ -129,6 +141,9 @@ kuro/
 │   ├── i18n.rs           Translations and language selection
 │   ├── config.rs         Configuration and validation
 │   ├── capture.rs        Packet parsing, capture and socket fallback
+│   ├── npcap.rs          Npcap, loaded at run time
+│   ├── packets.rs        Packet memory, decoding and pcap files
+│   ├── owners.rs         Socket owners and Windows services
 │   ├── mapper.rs         Flow, process and port mapping
 │   ├── rules.rs          Alert rules
 │   ├── daemon.rs         Collection loop and JSONL log

@@ -162,13 +162,17 @@ impl RuleEngine {
         }
         let severity = rule.severity;
         let port = flow.remote_port.unwrap_or_default().to_string();
+        let place = match &flow.remote_host {
+            Some(host) => format!("{host} ({text})"),
+            None => text.to_owned(),
+        };
         self.raise(
             "external_ip",
             "alert.external_ip",
             severity,
             format!("{}|{ip}", who(flow)),
             flow,
-            &[("ip", text), ("port", &port)],
+            &[("ip", &place), ("port", &port)],
             now,
         )
     }
@@ -353,6 +357,8 @@ mod tests {
             pid: process.map(|_| 42),
             process: process.map(Into::into),
             exe_path: None,
+            service: None,
+            remote_host: None,
             packets: None,
             bytes: None,
             byte_rate: None,

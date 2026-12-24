@@ -9,6 +9,10 @@ mod daemon;
 mod export;
 mod i18n;
 mod mapper;
+#[cfg(all(windows, feature = "pcap"))]
+mod npcap;
+mod owners;
+mod packets;
 mod rules;
 mod web;
 
@@ -401,6 +405,7 @@ fn run_web(path: &Path, args: &WebArgs, lang: Lang) -> Result<()> {
             Arc::clone(&config),
             listener,
             daemon.subscribe(),
+            daemon.packets(),
             async move {
                 let _ = stop.wait_for(|stop| *stop).await;
             },

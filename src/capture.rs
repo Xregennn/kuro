@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use etherparse::{Ipv6ExtensionSlice, LaxNetSlice, LaxSlicedPacket, TransportSlice, ip_number};
@@ -14,6 +15,8 @@ use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{CaptureConfig, ModeSetting};
+use crate::owners::Waker;
+use crate::packets::{self, PacketStore};
 
 /// Port that marks a flow as DNS.
 pub const DNS_PORT: u16 = 53;
@@ -63,7 +66,7 @@ pub enum CaptureMode {
 }
 
 /// One parsed packet.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Packet {
     /// Capture time; the parse time until the capture backend sets it.
     pub ts: DateTime<Utc>,
@@ -81,6 +84,21 @@ pub struct Packet {
     /// Not part of the public JSON shape; distinguishes DNS over TCP and UDP.
     #[serde(skip, default = "default_transport")]
     pub transport: Transport,
+    /// Server name the client asks for in HTTP or TLS.
+    #[serde(skip)]
+    pub host: Option<String>,
+    /// Name and addresses from a DNS answer.
+    #[serde(skip)]
+    pub answer: Option<packets::DnsAnswer>,
+    /// TCP flags.
+    #[serde(skip)]
+    pub flags: u8,
+    /// TCP sequence number.
+    #[serde(skip)]
+    pub seq: u32,
+    /// Where the application data starts and ends, from the IP header.
+    #[serde(skip)]
+    pub payload: std::ops::Range<usize>,
 }
 
 const fn default_transport() -> Transport {
@@ -136,7 +154,7 @@ impl LinkType {
     }
 }
 
-fn be16(data: &[u8], at: usize) -> Option<u16> {
+pub fn be16(data: &[u8], at: usize) -> Option<u16> {
     let bytes = data.get(at..at.checked_add(2)?)?;
     Some(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
@@ -187,14 +205,26 @@ pub fn parse_packet(data: &[u8], link: LinkType) -> Option<Packet> {
     let src_port = be16(payload.payload, 0)?;
     let dst_port = be16(payload.payload, 2)?;
 
-    let is_dns = src_port == DNS_PORT || dst_port == DNS_PORT;
-    let dns_query = match &sliced.transport {
+    // A snapped or fragmented segment has no complete transport header.
+    let (content, flags, seq) = match &sliced.transport {
+        Some(TransportSlice::Udp(udp)) => (udp.payload(), 0, 0),
+        Some(TransportSlice::Tcp(tcp)) => (tcp.payload(), tcp.slice()[13], tcp.sequence_number()),
+        _ if transport == Transport::Udp => (payload.payload.get(8..).unwrap_or_default(), 0, 0),
+        _ => (&payload.payload[payload.payload.len()..], 0, 0),
+    };
+    // `content` is a part of `ip`, so the difference is its position.
+    let start = (content.as_ptr() as usize)
+        .checked_sub(ip.as_ptr() as usize)
+        .filter(|start| start + content.len() <= ip.len())
+        .unwrap_or(ip.len());
+
+    let is_dns = src_port == DNS_PORT
+        || dst_port == DNS_PORT
+        || (transport == Transport::Udp && packets::looks_like_dns([src_port, dst_port], content));
+    let message = match transport {
         _ if !is_dns => None,
-        Some(TransportSlice::Udp(udp)) => parse_dns_query(udp.payload()),
-        Some(TransportSlice::Tcp(tcp)) => parse_tcp_dns_query(tcp.payload()),
-        // A snapped or fragmented datagram: skip the 8-byte header by hand.
-        _ if transport == Transport::Udp => payload.payload.get(8..).and_then(parse_dns_query),
-        _ => None,
+        Transport::Udp => Some(content),
+        Transport::Tcp => tcp_dns_message(content),
     };
 
     Some(Packet {
@@ -209,9 +239,16 @@ pub fn parse_packet(data: &[u8], link: LinkType) -> Option<Packet> {
         dst_ip,
         dst_port,
         len: u32::try_from(data.len()).unwrap_or(u32::MAX),
-        dns_query,
+        dns_query: message.and_then(parse_dns_query),
         hex_preview: hex_preview(ip),
         transport,
+        host: (transport == Transport::Tcp)
+            .then(|| packets::requested_host(content))
+            .flatten(),
+        answer: message.and_then(packets::dns_answer),
+        flags,
+        seq,
+        payload: start..start + content.len(),
     })
 }
 
@@ -229,34 +266,37 @@ fn hex_preview(data: &[u8]) -> String {
 }
 
 /// DNS over TCP prefixes each message with its length.
-fn parse_tcp_dns_query(segment: &[u8]) -> Option<String> {
+fn tcp_dns_message(segment: &[u8]) -> Option<&[u8]> {
     let len = usize::from(be16(segment, 0)?);
     let message = &segment[2..];
     // Later segments of a long answer have no prefix; a mismatch skips them.
-    if len < 12 || len < message.len() {
-        return None;
-    }
-    parse_dns_query(message)
+    (len >= 12 && len >= message.len()).then_some(message)
 }
 
 /// The name in the first question of a DNS message.
-///
-/// Bytes that are not printable ASCII are escaped as `\ddd`. Truncated names,
-/// overlong names and compression loops yield `None`.
 fn parse_dns_query(message: &[u8]) -> Option<String> {
-    const HEADER_LEN: usize = 12;
-    const MAX_NAME_LEN: usize = 255;
-
     let flags = be16(message, 2)?;
     let opcode = (flags >> 11) & 0xf;
     let questions = be16(message, 4)?;
     if opcode != 0 || questions != 1 {
         return None;
     }
+    read_dns_name(message, 12).map(|(name, _)| name)
+}
+
+/// Reads a name in a DNS message and returns it with the position after it.
+///
+/// Bytes that are not printable ASCII are escaped as `\ddd`. Truncated names,
+/// overlong names and compression loops yield `None`.
+pub fn read_dns_name(message: &[u8], start: usize) -> Option<(String, usize)> {
+    const HEADER_LEN: usize = 12;
+    const MAX_NAME_LEN: usize = 255;
 
     let mut name = String::new();
     let mut wire_len = 1;
-    let mut at = HEADER_LEN;
+    let mut at = start;
+    // Set at the first compression pointer, where the name ends in place.
+    let mut end = None;
     loop {
         let len = usize::from(*message.get(at)?);
         match len >> 6 {
@@ -292,6 +332,7 @@ fn parse_dns_query(message: &[u8]) -> Option<String> {
                 if target < HEADER_LEN || target >= at {
                     return None;
                 }
+                end.get_or_insert(at + 2);
                 at = target;
             }
             _ => return None,
@@ -300,7 +341,7 @@ fn parse_dns_query(message: &[u8]) -> Option<String> {
     if name.is_empty() {
         name.push('.');
     }
-    Some(name)
+    Some((name, end.unwrap_or(at + 1)))
 }
 
 /// Endpoints of a packet, in its direction of travel.
@@ -323,6 +364,8 @@ pub struct PacketStats {
     pub dns_queries: Vec<String>,
     /// Preview of the most recent packet.
     pub hex_preview: String,
+    /// Server name the sender asked for.
+    pub host: Option<String>,
 }
 
 /// Everything captured since the previous tick.
@@ -331,6 +374,10 @@ pub struct PacketBatch {
     /// All packets seen, including those that are not TCP or UDP.
     pub total_packets: u64,
     pub flows: HashMap<PacketKey, PacketStats>,
+    /// Bytes of all counted packets.
+    pub total_bytes: u64,
+    /// Names from DNS answers.
+    pub hosts: HashMap<IpAddr, String>,
 }
 
 #[cfg_attr(not(feature = "pcap"), allow(dead_code))]
@@ -340,6 +387,14 @@ impl PacketBatch {
     pub fn add(&mut self, packet: Option<Packet>) {
         self.total_packets += 1;
         let Some(packet) = packet else { return };
+        self.total_bytes += u64::from(packet.len);
+        if let Some(answer) = packet.answer
+            && self.hosts.len() < MAX_BATCH_FLOWS
+        {
+            for ip in answer.addresses {
+                self.hosts.insert(ip.to_canonical(), answer.name.clone());
+            }
+        }
         let key = PacketKey {
             transport: packet.transport,
             src: SocketAddr::new(packet.src_ip.to_canonical(), packet.src_port),
@@ -356,11 +411,13 @@ impl PacketBatch {
             last_ts: packet.ts,
             dns_queries: Vec::new(),
             hex_preview: String::new(),
+            host: None,
         });
         stats.packets += 1;
         stats.bytes += u64::from(packet.len);
         stats.last_ts = stats.last_ts.max(packet.ts);
         stats.hex_preview = packet.hex_preview;
+        stats.host = packet.host.or(stats.host.take());
         if let Some(name) = packet.dns_query
             && stats.dns_queries.len() < MAX_BATCH_QUERIES
             && !stats.dns_queries.contains(&name)
@@ -380,15 +437,26 @@ pub trait PacketSource: Send {
     fn local_addresses(&self) -> &[IpAddr];
 }
 
+/// Packet contents, shared between the capture and the dashboard.
+pub type SharedStore = Arc<Mutex<PacketStore>>;
+
 /// Starts packet capture as configured.
 ///
+/// Traffic of the dashboard itself, on `own_port`, is left out.
+///
 /// On failure returns the locale key that explains why socket mode is used.
-pub fn start(config: &CaptureConfig) -> Result<Box<dyn PacketSource>, &'static str> {
+#[cfg_attr(not(feature = "pcap"), allow(unused_variables))]
+pub fn start(
+    config: &CaptureConfig,
+    own_port: u16,
+    store: &SharedStore,
+    waker: &Waker,
+) -> Result<Box<dyn PacketSource>, &'static str> {
     if config.mode == ModeSetting::Socket {
         return Err("mode.note.socket_selected");
     }
     #[cfg(feature = "pcap")]
-    return live::start(config);
+    return live::start(config, own_port, store, waker);
     #[cfg(not(feature = "pcap"))]
     Err("mode.note.feature_disabled")
 }
@@ -439,51 +507,121 @@ pub fn read_sockets() -> Result<Vec<SocketEntry>, netstat2::error::Error> {
     Ok(entries)
 }
 
+#[cfg(all(feature = "pcap", not(windows)))]
+mod libpcap {
+    //! The same interface as `npcap`, on top of the `pcap` crate.
+
+    use std::net::IpAddr;
+
+    use chrono::{DateTime, Utc};
+
+    pub struct Device {
+        pub name: String,
+        pub description: String,
+        pub addresses: Vec<IpAddr>,
+        pub loopback: bool,
+        pub up: bool,
+    }
+
+    pub fn is_available() -> bool {
+        true
+    }
+
+    pub fn devices() -> Option<Vec<Device>> {
+        let devices = pcap::Device::list().ok()?;
+        let convert = |device: pcap::Device| Device {
+            loopback: device.flags.is_loopback(),
+            up: device.flags.is_up(),
+            addresses: device.addresses.iter().map(|a| a.addr).collect(),
+            description: device.desc.unwrap_or_default(),
+            name: device.name,
+        };
+        Some(devices.into_iter().map(convert).collect())
+    }
+
+    pub struct Capture(pcap::Capture<pcap::Active>);
+
+    impl Capture {
+        pub fn open(name: &str, snaplen: u32, promiscuous: bool, timeout_ms: i32) -> Option<Self> {
+            let capture = pcap::Capture::from_device(name).ok()?;
+            let capture = capture
+                .promisc(promiscuous)
+                .snaplen(i32::try_from(snaplen).unwrap_or(i32::MAX))
+                .immediate_mode(true)
+                .timeout(timeout_ms);
+            capture.open().ok().map(Self)
+        }
+
+        pub fn datalink(&self) -> i32 {
+            self.0.get_datalink().0
+        }
+
+        // The field widths of `timeval` differ between platforms.
+        #[allow(clippy::unnecessary_cast)]
+        pub fn next(&mut self, receive: impl FnOnce(&[u8], DateTime<Utc>, u32)) -> bool {
+            match self.0.next_packet() {
+                Ok(packet) => {
+                    let ts = packet.header.ts;
+                    let nanos = u32::try_from(ts.tv_usec).unwrap_or(0).saturating_mul(1_000);
+                    let ts = DateTime::from_timestamp(ts.tv_sec as i64, nanos);
+                    receive(packet.data, ts.unwrap_or_else(Utc::now), packet.header.len);
+                    true
+                }
+                Err(pcap::Error::TimeoutExpired) => true,
+                Err(_) => false,
+            }
+        }
+    }
+}
+
 #[cfg(feature = "pcap")]
 mod live {
     //! Live capture through libpcap or Npcap.
 
-    use std::net::{IpAddr, UdpSocket};
+    use std::collections::HashSet;
+    use std::net::{IpAddr, SocketAddr, UdpSocket};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::JoinHandle;
 
-    use chrono::{DateTime, Utc};
-    use pcap::{Active, Capture, Device, PacketHeader};
-
-    use super::{LinkType, PacketBatch, PacketSource, parse_packet};
+    #[cfg(not(windows))]
+    use super::libpcap::{self as backend, Capture, Device};
+    use super::{LinkType, PacketBatch, PacketSource, SharedStore, Transport, parse_packet};
     use crate::config::CaptureConfig;
+    #[cfg(windows)]
+    use crate::npcap::{self as backend, Capture, Device};
+    use crate::owners::Waker;
+    use crate::packets::{HostFinder, StoredPacket};
 
     /// How long a read waits, and so how long stopping can take.
     const READ_TIMEOUT_MS: i32 = 200;
 
     const OPEN_FAILED: &str = "mode.note.open_failed";
 
-    #[derive(Default)]
     struct Shared {
         batch: Mutex<PacketBatch>,
+        store: SharedStore,
         stop: AtomicBool,
+        own_port: u16,
+        waker: Waker,
     }
 
     struct LiveCapture {
         shared: Arc<Shared>,
-        thread: Option<JoinHandle<()>>,
+        /// The main interface first, then the loopback interface.
+        threads: Vec<JoinHandle<()>>,
         addresses: Vec<IpAddr>,
     }
 
     impl PacketSource for LiveCapture {
         fn take_batch(&mut self) -> PacketBatch {
-            let mut batch = self
-                .shared
-                .batch
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            std::mem::take(&mut *batch)
+            let batch = self.shared.batch.lock();
+            std::mem::take(&mut *batch.unwrap_or_else(PoisonError::into_inner))
         }
 
         fn is_alive(&self) -> bool {
-            self.thread
-                .as_ref()
+            self.threads
+                .first()
                 .is_some_and(|thread| !thread.is_finished())
         }
 
@@ -495,101 +633,132 @@ mod live {
     impl Drop for LiveCapture {
         fn drop(&mut self) {
             self.shared.stop.store(true, Ordering::Relaxed);
-            if let Some(thread) = self.thread.take() {
+            for thread in self.threads.drain(..) {
                 let _ = thread.join();
             }
         }
     }
 
-    pub fn start(config: &CaptureConfig) -> Result<Box<dyn PacketSource>, &'static str> {
-        #[cfg(windows)]
-        if !npcap::load() {
+    pub fn start(
+        config: &CaptureConfig,
+        own_port: u16,
+        store: &SharedStore,
+        waker: &Waker,
+    ) -> Result<Box<dyn PacketSource>, &'static str> {
+        if !backend::is_available() {
             return Err("mode.note.npcap_missing");
         }
-
-        let devices = Device::list().map_err(|_| OPEN_FAILED)?;
-        let device = select_device(devices, &config.interface).ok_or(OPEN_FAILED)?;
-        let addresses = device.addresses.iter().map(|a| a.addr).collect();
-        let capture = Capture::from_device(device)
-            .map_err(|_| OPEN_FAILED)?
-            .promisc(config.promiscuous)
-            .snaplen(i32::try_from(config.snaplen).unwrap_or(i32::MAX))
-            .timeout(READ_TIMEOUT_MS)
-            .open()
-            .map_err(|_| OPEN_FAILED)?;
-        let link = LinkType::from_datalink(capture.get_datalink().0).ok_or(OPEN_FAILED)?;
-
-        let shared = Arc::new(Shared::default());
-        let thread = std::thread::Builder::new()
-            .name("kuro-capture".to_owned())
-            .spawn({
-                let shared = Arc::clone(&shared);
-                move || run(capture, link, &shared)
-            })
-            .map_err(|_| OPEN_FAILED)?;
-        Ok(Box::new(LiveCapture {
+        let mut devices = backend::devices().ok_or(OPEN_FAILED)?;
+        let main = select_device(&devices, &config.interface).ok_or(OPEN_FAILED)?;
+        let main = devices.swap_remove(main);
+        let shared = Arc::new(Shared {
+            batch: Mutex::default(),
+            store: Arc::clone(store),
+            stop: AtomicBool::new(false),
+            own_port,
+            waker: waker.clone(),
+        });
+        let mut capture = LiveCapture {
             shared,
-            thread: Some(thread),
-            addresses,
-        }))
+            threads: Vec::new(),
+            addresses: main.addresses.clone(),
+        };
+        capture.add(&main, config).ok_or(OPEN_FAILED)?;
+        // Connections between local programs are a bonus, so a failure is fine.
+        if config.loopback && !main.loopback {
+            let loopback = devices.iter().find(|device| device.loopback);
+            let _ = loopback.and_then(|device| capture.add(device, config));
+        }
+        Ok(Box::new(capture))
+    }
+
+    impl LiveCapture {
+        fn add(&mut self, device: &Device, config: &CaptureConfig) -> Option<()> {
+            let capture = Capture::open(
+                &device.name,
+                config.snaplen,
+                config.promiscuous,
+                READ_TIMEOUT_MS,
+            )?;
+            let link = LinkType::from_datalink(capture.datalink())?;
+            let shared = Arc::clone(&self.shared);
+            let thread = std::thread::Builder::new()
+                .name("kuro-capture".to_owned())
+                .spawn(move || run(capture, link, &shared))
+                .ok()?;
+            self.threads.push(thread);
+            Some(())
+        }
     }
 
     /// Reads until told to stop or until the interface fails.
-    fn run(mut capture: Capture<Active>, link: LinkType, shared: &Shared) {
-        while !shared.stop.load(Ordering::Relaxed) {
-            match capture.next_packet() {
-                Ok(raw) => {
-                    let mut packet = parse_packet(raw.data, link);
-                    if let Some(packet) = &mut packet {
-                        packet.len = raw.header.len;
-                        packet.ts = timestamp(raw.header);
+    fn run(mut capture: Capture, link: LinkType, shared: &Shared) {
+        const MAX_SEEN: usize = 8_192;
+        let mut hosts = HostFinder::default();
+        let mut seen = HashSet::new();
+        let mut running = true;
+        while running && !shared.stop.load(Ordering::Relaxed) {
+            running = capture.next(|data, ts, len| {
+                let mut packet = parse_packet(data, link);
+                if let Some(packet) = &mut packet {
+                    packet.len = len;
+                    packet.ts = ts;
+                    let own = [packet.src_port, packet.dst_port].contains(&shared.own_port);
+                    if own && packet.src_ip.is_loopback() {
+                        return;
                     }
-                    shared
-                        .batch
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .add(packet);
+                    if let Some(ip) = link.ip_layer(data) {
+                        let src = SocketAddr::new(packet.src_ip.to_canonical(), packet.src_port);
+                        let dst = SocketAddr::new(packet.dst_ip.to_canonical(), packet.dst_port);
+                        if seen.insert((packet.transport, src, dst)) {
+                            shared.waker.wake();
+                            if seen.len() > MAX_SEEN {
+                                seen.clear();
+                            }
+                        }
+                        if packet.transport == Transport::Tcp {
+                            let content = &ip[packet.payload.clone()];
+                            let found = hosts.add((src, dst), packet.flags, packet.seq, content);
+                            packet.host = found.unwrap_or(packet.host.take());
+                        }
+                        let stored = StoredPacket {
+                            seq: 0,
+                            ts,
+                            transport: packet.transport,
+                            src,
+                            dst,
+                            len,
+                            flags: packet.flags,
+                            payload_at: packet.payload.start,
+                            // Short frames are padded; the padding is not data.
+                            data: ip[..packet.payload.end].into(),
+                        };
+                        let store = shared.store.lock();
+                        store.unwrap_or_else(PoisonError::into_inner).push(stored);
+                    }
                 }
-                Err(pcap::Error::TimeoutExpired) => {}
-                Err(_) => return,
-            }
+                let batch = shared.batch.lock();
+                batch.unwrap_or_else(PoisonError::into_inner).add(packet);
+            });
         }
     }
 
-    // The field widths of `timeval` differ between platforms.
-    #[allow(clippy::unnecessary_cast)]
-    fn timestamp(header: &PacketHeader) -> DateTime<Utc> {
-        let ts = header.ts;
-        let nanos = u32::try_from(ts.tv_usec).unwrap_or(0).saturating_mul(1_000);
-        DateTime::from_timestamp(ts.tv_sec as i64, nanos).unwrap_or_else(Utc::now)
-    }
-
-    fn select_device(devices: Vec<Device>, wanted: &str) -> Option<Device> {
-        let has_address =
-            |device: &Device, ip: IpAddr| device.addresses.iter().any(|a| a.addr == ip);
+    fn select_device(devices: &[Device], wanted: &str) -> Option<usize> {
         if !wanted.is_empty() {
             let ip: Option<IpAddr> = wanted.parse().ok();
-            return devices.into_iter().find(|device| {
+            return devices.iter().position(|device| {
                 device.name.eq_ignore_ascii_case(wanted)
-                    || device
-                        .desc
-                        .as_deref()
-                        .is_some_and(|desc| desc.eq_ignore_ascii_case(wanted))
-                    || ip.is_some_and(|ip| has_address(device, ip))
+                    || device.description.eq_ignore_ascii_case(wanted)
+                    || ip.is_some_and(|ip| device.addresses.contains(&ip))
             });
         }
         let outbound = outbound_addresses();
-        let position = devices
-            .iter()
-            .position(|device| outbound.iter().any(|&ip| has_address(device, ip)))
-            .or_else(|| {
-                devices.iter().position(|device| {
-                    device.flags.is_up()
-                        && !device.flags.is_loopback()
-                        && !device.addresses.is_empty()
-                })
-            })?;
-        devices.into_iter().nth(position)
+        let has_outbound =
+            |device: &Device| outbound.iter().any(|ip| device.addresses.contains(ip));
+        devices.iter().position(has_outbound).or_else(|| {
+            let usable = |d: &Device| d.up && !d.loopback && !d.addresses.is_empty();
+            devices.iter().position(usable)
+        })
     }
 
     /// Local addresses of the default routes. Connecting a UDP socket only
@@ -604,83 +773,6 @@ mod live {
             })
             .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
             .collect()
-    }
-
-    #[cfg(windows)]
-    mod npcap {
-        //! `wpcap.dll` is delay-loaded, so it must be in memory before the
-        //! first pcap call. Only the system directory is searched.
-
-        use std::ffi::{OsString, c_void};
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
-        use std::path::PathBuf;
-
-        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
-        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
-
-        // The `pcap` crate pulls in windows-sys 0.36, whose import library
-        // offers these functions from vertdll.dll. That DLL only works inside
-        // enclaves, so the standard library would crash when a thread waits.
-        // Importing them here makes the linker choose the right DLL.
-        #[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
-        unsafe extern "system" {
-            fn WaitOnAddress(
-                address: *const c_void,
-                compare: *const c_void,
-                size: usize,
-                milliseconds: u32,
-            ) -> i32;
-            fn WakeByAddressAll(address: *const c_void);
-            fn WakeByAddressSingle(address: *const c_void);
-        }
-
-        #[used]
-        static WAIT: unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32 =
-            WaitOnAddress;
-        #[used]
-        static WAKE: [unsafe extern "system" fn(*const c_void); 2] =
-            [WakeByAddressAll, WakeByAddressSingle];
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
-            fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
-        }
-
-        fn system_directory() -> Option<PathBuf> {
-            let mut buffer = [0u16; 1024];
-            // SAFETY: the pointer and length describe a writable buffer.
-            let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
-            let path = buffer.get(..len as usize).filter(|path| !path.is_empty())?;
-            Some(OsString::from_wide(path).into())
-        }
-
-        /// Loads the Npcap library, or reports that it is not installed.
-        pub fn load() -> bool {
-            let Some(system) = system_directory() else {
-                return false;
-            };
-            // Npcap installs to its own directory; the second path is its
-            // WinPcap-compatible mode.
-            [system.join("Npcap"), system]
-                .iter()
-                .map(|dir| dir.join("wpcap.dll"))
-                .filter(|dll| dll.is_file())
-                .any(|dll| {
-                    let name: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
-                    // SAFETY: `name` is an absolute, NUL-terminated path. The
-                    // module stays loaded, so later delay-load lookups by base
-                    // name resolve to it.
-                    let module = unsafe {
-                        LoadLibraryExW(
-                            name.as_ptr(),
-                            std::ptr::null_mut(),
-                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-                        )
-                    };
-                    !module.is_null()
-                })
-        }
     }
 }
 
@@ -867,7 +959,7 @@ mod tests {
                 let _ = parse_packet(&data, link);
             }
             let _ = parse_dns_query(&data);
-            let _ = parse_tcp_dns_query(&data);
+            let _ = tcp_dns_message(&data).and_then(parse_dns_query);
         }
     }
 

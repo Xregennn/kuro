@@ -5,8 +5,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -16,15 +16,20 @@ use serde::{Deserialize, Serialize};
 use sysinfo::Networks;
 use tokio::sync::watch;
 
-use crate::capture::{self, CaptureMode, PacketSource};
+use crate::capture::{self, CaptureMode, PacketSource, SharedStore};
 use crate::config::Config;
 use crate::export::rotated_path;
 use crate::i18n::{Lang, LocalizedError};
-use crate::mapper::{Flow, Mapper, Observation, ProcessCache, locked_ports, socket_pids};
+use crate::mapper::{Flow, Mapper, Observation, locked_ports, socket_pids};
+use crate::owners::{Owners, Sample};
+use crate::packets::PacketStore;
 use crate::rules::{Alert, RuleEngine};
 
 /// Alerts kept for the dashboard.
 const MAX_ALERTS: usize = 200;
+
+/// Time covered by the traffic history.
+const HISTORY: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
 /// Headline numbers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -32,6 +37,8 @@ pub struct Kpis {
     pub active_processes: u32,
     pub locked_ports: u32,
     pub packets_per_sec: f64,
+    #[serde(default)]
+    pub bytes_per_sec: f64,
     pub active_alerts: u32,
 }
 
@@ -56,6 +63,17 @@ pub struct Snapshot {
     pub flows: Vec<Flow>,
     /// Newest first, at most 200.
     pub alerts: Vec<Alert>,
+    /// Traffic of the last minutes, oldest first. Served separately.
+    #[serde(skip)]
+    pub history: Arc<Vec<TrafficPoint>>,
+}
+
+/// Traffic at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct TrafficPoint {
+    pub ts: DateTime<Utc>,
+    pub packets_per_sec: f64,
+    pub bytes_per_sec: f64,
 }
 
 /// New log records of one tick.
@@ -71,7 +89,9 @@ struct Collector {
     source: Option<Box<dyn PacketSource>>,
     mode_note: Option<&'static str>,
     mapper: Mapper,
-    processes: ProcessCache,
+    owners: Owners,
+    store: SharedStore,
+    history: VecDeque<TrafficPoint>,
     rules: RuleEngine,
     networks: Option<Networks>,
     local_addresses: HashSet<IpAddr>,
@@ -83,7 +103,12 @@ struct Collector {
 
 impl Collector {
     fn new(config: &Config, lang: Lang) -> Self {
-        let (source, mode_note) = match capture::start(&config.capture) {
+        let memory = usize::try_from(config.capture.packet_memory_mb).unwrap_or(0) * 1024 * 1024;
+        let store = Arc::new(Mutex::new(PacketStore::new(memory)));
+        // Watch first, so that the owners of the first packets are known.
+        let owners = Owners::start();
+        let started = capture::start(&config.capture, config.web.port, &store, &owners.waker());
+        let (source, mode_note) = match started {
             Ok(source) => (Some(source), None),
             Err(note) => (None, Some(note)),
         };
@@ -93,7 +118,9 @@ impl Collector {
             source,
             mode_note,
             mapper: Mapper::new(config.capture.retention_secs, config.capture.max_flows),
-            processes: ProcessCache::new(),
+            owners,
+            store,
+            history: VecDeque::new(),
             rules: RuleEngine::new(&config.rules, lang),
             networks: Networks::new_with_refreshed_list().ok(),
             local_addresses: HashSet::new(),
@@ -122,30 +149,50 @@ impl Collector {
         let batch = self.source.as_mut().map(|source| source.take_batch());
         let elapsed = self.last_tick.elapsed();
         self.last_tick = Instant::now();
-        let interface_packets = self.refresh_interfaces();
+        let (interface_packets, interface_bytes) = self.refresh_interfaces();
 
-        let sockets = capture::read_sockets()
+        let Sample {
+            sockets,
+            recent,
+            processes,
+        } = self
+            .owners
+            .sample()
             .map_err(|e| LocalizedError::new("error.collect_failed", &[("reason", &e)]))?;
         let pids = socket_pids(&sockets);
-        self.processes.refresh(&pids);
 
-        let packets = batch
+        let (packets, bytes) = batch
             .as_ref()
-            .map_or(interface_packets, |batch| batch.total_packets);
+            .map_or((interface_packets, interface_bytes), |batch| {
+                (batch.total_packets, batch.total_bytes)
+            });
         // Right after the start there is no meaningful period to divide by.
-        let packets_per_sec = if elapsed >= Duration::from_millis(100) {
-            packets as f64 / elapsed.as_secs_f64()
-        } else {
-            0.0
+        let per_second = |amount: u64| {
+            if elapsed >= Duration::from_millis(100) {
+                amount as f64 / elapsed.as_secs_f64()
+            } else {
+                0.0
+            }
         };
+        let (packets_per_sec, bytes_per_sec) = (per_second(packets), per_second(bytes));
 
         let now = Utc::now();
+        self.history.push_back(TrafficPoint {
+            ts: now,
+            packets_per_sec,
+            bytes_per_sec,
+        });
+        let oldest = now - HISTORY;
+        while self.history.front().is_some_and(|point| point.ts < oldest) {
+            self.history.pop_front();
+        }
         self.mapper.update(Observation {
             now,
             elapsed,
             sockets: &sockets,
             packets: batch,
-            processes: self.processes.known(),
+            processes: &processes,
+            recent: &recent,
             local_addresses: &self.local_addresses,
         });
         let mut alerts = self.rules.evaluate(&self.mapper.rule_candidates(), now);
@@ -174,11 +221,13 @@ impl Collector {
                     active_processes: count(pids.len()),
                     locked_ports: count(locked_ports(&sockets).len()),
                     packets_per_sec,
+                    bytes_per_sec,
                     active_alerts: self.rules.active_count(now),
                 },
             },
             flows: self.mapper.flows(),
             alerts: self.alerts.iter().cloned().collect(),
+            history: Arc::new(self.history.iter().copied().collect()),
         };
         let changes = Changes {
             flows: self.mapper.take_changed(),
@@ -187,23 +236,25 @@ impl Collector {
         Ok((snapshot, changes))
     }
 
-    /// Updates the local addresses and returns the packets since the last call.
-    fn refresh_interfaces(&mut self) -> u64 {
+    /// Updates the local addresses and returns the packets and bytes since
+    /// the last call.
+    fn refresh_interfaces(&mut self) -> (u64, u64) {
         self.local_addresses.clear();
         if let Some(source) = &self.source {
             self.local_addresses.extend(source.local_addresses());
         }
         let Some(networks) = &mut self.networks else {
-            return 0;
+            return (0, 0);
         };
         networks.refresh(true);
-        let mut packets = 0;
+        let (mut packets, mut bytes) = (0, 0);
         for data in networks.values() {
             packets += data.packets_received() + data.packets_transmitted();
+            bytes += data.received() + data.transmitted();
             self.local_addresses
                 .extend(data.ip_networks().iter().map(|network| network.addr));
         }
-        packets
+        (packets, bytes)
     }
 }
 
@@ -225,6 +276,7 @@ pub fn collect_once(config: &Config, lang: Lang) -> Result<Snapshot> {
 
 /// The running collector. Dropping it stops the loop and flushes the log.
 pub struct Daemon {
+    store: SharedStore,
     snapshots: watch::Receiver<Arc<Snapshot>>,
     stop: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -242,6 +294,7 @@ impl Daemon {
     ) -> Result<Self> {
         let interval = Duration::from_millis(config.daemon.interval_ms);
         let mut collector = Collector::new(config, lang);
+        let store = Arc::clone(&collector.store);
         let mut log = JsonlLog::new(
             &config.daemon.log_path,
             config.daemon.max_log_mb.saturating_mul(1024 * 1024),
@@ -283,10 +336,16 @@ impl Daemon {
                 }
             })?;
         Ok(Self {
+            store,
             snapshots,
             stop: Some(stop),
             thread: Some(thread),
         })
+    }
+
+    /// The captured packet contents.
+    pub fn packets(&self) -> SharedStore {
+        Arc::clone(&self.store)
     }
 
     /// Follows the snapshots.
@@ -423,6 +482,8 @@ mod tests {
             pid: None,
             process: None,
             exe_path: None,
+            service: None,
+            remote_host: None,
             packets: None,
             bytes: None,
             byte_rate: None,
