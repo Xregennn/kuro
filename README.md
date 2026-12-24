@@ -8,6 +8,7 @@ KURO shows which processes on your computer are using the network. It collects c
 
 - Maps each connection to its process, Windows service, PID, executable, state and port
 - Shows the names of remote servers, learned from DNS, TLS and HTTP traffic
+- Explains in plain language what a connection is doing, step by step
 - Opens any connection down to its packets: text, hex and headers, with a `.pcap` download for Wireshark
 - Charts traffic live and groups it by app
 - Lists locked ports: ports held by a process that is listening on or bound to them

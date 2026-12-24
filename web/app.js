@@ -666,14 +666,14 @@
   /* ---------- Packet contents ---------- */
 
   const PACKET_LIMIT = 1000;
-  const packets = { flowId: null, list: [], rows: new Map(), selected: null, contents: null, loading: false, failed: false };
+  const packets = { flowId: null, flow: null, view: "story", list: [], rows: new Map(), selected: null, contents: null, loading: false, failed: false };
 
   const showsEmpty = () => $("packets-all").checked;
-  const visiblePackets = () => packets.list.filter((packet) => showsEmpty() || packet.kind !== "empty");
+  const visiblePackets = () => packets.list.filter((packet) => showsEmpty() || packet.kind !== "empty" || packet.seq === packets.selected);
 
   const openPackets = () => {
     const flow = state.selectedFlow;
-    Object.assign(packets, { flowId: flow.id, list: [], rows: new Map(), selected: null, contents: null, failed: false });
+    Object.assign(packets, { flowId: flow.id, flow, view: "story", list: [], rows: new Map(), selected: null, contents: null, failed: false });
     $("packet-list").replaceChildren();
     const remote = flow.remote_host ?? remoteAddress(flow);
     setText($("packets-title"), [processName(flow), remote && clean(remote)].filter(Boolean).join(" → "));
@@ -723,6 +723,131 @@
     $("packet-view").scrollTop = 0;
   };
 
+  // Well-known ports, to say in words what a connection is for.
+  const PORT_USES = {
+    443: "web_secure", 8443: "web_secure", 80: "web", 8080: "web", 53: "dns", 22: "remote", 3389: "remote",
+    25: "mail", 465: "mail", 587: "mail", 143: "mail", 993: "mail", 110: "mail", 995: "mail",
+  };
+  const BURST_GAP_MS = 1500;
+  const SMALL_BURST = 300;
+  const KEEPALIVE_GAP_MS = 5000;
+
+  // Turns packets into steps a person can follow. Packets that carry data
+  // without readable meaning are summed up until the connection falls quiet.
+  const tellStory = (list, server) => {
+    const steps = [];
+    let burst = null;
+    let closed = false;
+    let greeting = false; // between the request for encryption and the answer
+    let lastData = -Infinity;
+    let message = -Infinity; // time of the last part of an HTTP message
+    const add = (packet, key, params = {}) => {
+      burst = null;
+      steps.push({ seq: packet.seq, at: packet.ts, key, params, outgoing: packet.outgoing });
+    };
+    for (const packet of list) {
+      const info = clean(packet.info);
+      if (packet.kind === "empty") {
+        if (info === "SYN") add(packet, packet.outgoing ? "open" : "open_in");
+        else if (/FIN|RST/.test(info) && !closed) { closed = true; add(packet, info.includes("RST") ? "reset" : "close"); }
+      } else if (packet.kind === "dns") {
+        const [question, answer] = info.split(" = ");
+        const name = question.slice(question.indexOf(" ") + 1);
+        if (answer === undefined) add(packet, "dns_ask", { name });
+        else if (/[.:]/.test(answer)) add(packet, "dns_answer", { name, answer });
+        else add(packet, "dns_empty", { name });
+      } else if (packet.kind === "http") {
+        const status = /^HTTP\/\S+ (.+)/.exec(info);
+        message = Date.parse(packet.ts);
+        lastData = message;
+        add(packet, status ? "http_answer" : "http_ask", { text: status ? status[1] : info.replace(/ HTTP\/\S+$/, "") });
+      } else if (packet.kind === "tls" && info.startsWith("TLS ClientHello")) {
+        const name = info.slice(16);
+        greeting = true;
+        // Tools that get around blocking send another name ahead of the real one.
+        const decoy = name && server && name !== server;
+        add(packet, decoy ? "tls_decoy" : name ? "tls_ask" : "tls_ask_unnamed", { name, server });
+      } else if (packet.kind === "tls" && info === "TLS ServerHello") {
+        greeting = false;
+        add(packet, "tls_answer");
+      } else if (packet.kind !== "tls") {
+        const at = Date.parse(packet.ts);
+        const quiet = at - lastData > KEEPALIVE_GAP_MS;
+        lastData = at;
+        if (greeting && packet.outgoing) continue; // rest of the split request
+        if (at - message < BURST_GAP_MS) { message = at; continue; } // rest of the HTTP message
+        if (!burst || at - burst.last > BURST_GAP_MS) {
+          burst = { seq: packet.seq, at: packet.ts, sent: 0, received: 0, quiet };
+          steps.push(burst);
+        }
+        burst.last = at;
+        burst[packet.outgoing ? "sent" : "received"] += packet.payload_len;
+      }
+    }
+    return steps;
+  };
+
+  const describeStep = (step) => {
+    if (step.key) return [t(`ui.story.${step.key}`, step.params), step.outgoing];
+    const { sent, received } = step;
+    const sizes = { sent: formatBytes(sent), received: formatBytes(received) };
+    if (step.quiet && sent + received < SMALL_BURST) return [t("ui.story.small", { size: formatBytes(sent + received) }), sent >= received];
+    if (!sent) return [t("ui.story.only_received", sizes), false];
+    if (!received) return [t("ui.story.only_sent", sizes), true];
+    if (received > sent * 3) return [t("ui.story.received", sizes), false];
+    if (sent > received * 3) return [t("ui.story.sent", sizes), true];
+    return [t("ui.story.both", sizes), true];
+  };
+
+  const renderStory = () => {
+    const { flow, list } = packets;
+    const remote = flow.remote_host ?? flow.remote_ip;
+    const use = flow.protocol === "DNS" ? "dns" : PORT_USES[flow.remote_port] ?? "other";
+    const names = { process: processName(flow), server: remote ? clean(remote) : t("ui.value.none") };
+    setText($("story-lead"), t(flow.listening || !remote ? "ui.story.lead_listening" : `ui.story.lead_${use}`, names));
+    const total = (outgoing) => formatBytes(list.reduce((sum, packet) => sum + (packet.outgoing === outgoing ? packet.payload_len : 0), 0));
+    const secret = list.some((packet) => packet.kind === "encrypted" || packet.kind === "tls");
+    setText($("story-note"), list.length
+      ? `${t("ui.story.totals", { sent: total(true), received: total(false) })} ${secret ? t("ui.story.secret") : ""}`.trim() : "");
+
+    const steps = tellStory(list, flow.remote_host).slice(-300);
+    const box = $("story-list");
+    // Steps only grow at the end, so rows are reused by position.
+    while (box.children.length > steps.length) box.lastElementChild.remove();
+    steps.forEach((step, i) => {
+      let row = box.children[i];
+      if (!row) {
+        row = el("li");
+        const button = el("button", "step");
+        button.type = "button";
+        const way = el("span", "packet-way");
+        way.setAttribute("aria-hidden", "true");
+        button.append(way, el("span", "step-text"), el("span", "packet-time"));
+        button.addEventListener("click", () => {
+          setPacketsView("list");
+          selectPacket(Number(row.dataset.seq));
+          packets.rows.get(Number(row.dataset.seq))?.li.scrollIntoView({ block: "center" });
+        });
+        row.append(button);
+        box.append(row);
+      }
+      const [text, outgoing] = describeStep(step);
+      const [way, label, time] = row.firstElementChild.children;
+      row.dataset.seq = step.seq;
+      setText(way, outgoing ? "↑" : "↓");
+      way.className = `packet-way ${outgoing ? "is-out" : "is-in"}`;
+      setText(label, text);
+      setText(time, fmt.time.format(new Date(step.at)));
+    });
+    setHidden($("story-empty"), steps.length > 0);
+    setText($("story-empty"), t(packets.failed ? "ui.flows.load_failed" : list.length ? "ui.packets.only_empty" : "ui.packets.none"));
+  };
+
+  const setPacketsView = (view) => {
+    packets.view = view;
+    renderPackets();
+  };
+
   const createPacketRow = (packet) => {
     const li = el("li");
     const button = el("button", "packet");
@@ -742,6 +867,14 @@
 
   const renderPackets = () => {
     if (!$("packets").open) return;
+    const story = packets.view === "story";
+    setHidden($("story"), !story);
+    setHidden($("packets-body"), story);
+    setHidden($("packets-all-label"), story);
+    for (const button of document.querySelectorAll("[data-packets-view]")) {
+      setAttr(button, "aria-pressed", String(button.dataset.packetsView === packets.view));
+    }
+    if (story) { renderStory(); return; }
     const shown = visiblePackets();
     const list = $("packet-list");
     const wanted = shown.map((packet) => {
@@ -1222,6 +1355,9 @@
 
     $("open-packets").addEventListener("click", openPackets);
     $("packets-close").addEventListener("click", () => $("packets").close());
+    for (const button of document.querySelectorAll("[data-packets-view]")) {
+      button.addEventListener("click", () => setPacketsView(button.dataset.packetsView));
+    }
     $("packets-all").addEventListener("change", renderPackets);
     $("packet-list").addEventListener("keydown", movePacketFocus);
     $("packets").addEventListener("click", (event) => { if (event.target === $("packets")) $("packets").close(); });

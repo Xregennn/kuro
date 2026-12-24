@@ -522,6 +522,27 @@ td.c-seen, td.c-pid { color: var(--text-2); }
 .packets-head h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .check { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 14px; cursor: pointer; }
 .check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.story { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 22px 20px; scrollbar-color: #45423f transparent; scrollbar-width: thin; }
+.story-lead { font: 500 21px/1.4 var(--serif); overflow-wrap: anywhere; text-wrap: pretty; }
+.story .packet-note { max-width: 80ch; margin-top: 8px; }
+.story-list { margin: 20px 0 0; padding: 0; border-top: 1px solid var(--border); list-style: none; }
+.step {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 8px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+.step:hover { background: var(--surface-2); }
+.step:focus-visible { outline-offset: -2px; }
+.step-text { overflow-wrap: anywhere; }
 .packets-body { display: grid; flex: 1; grid-template-columns: minmax(300px, 40%) minmax(0, 1fr); min-height: 0; }
 .packet-side, .packet-view { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-color: #45423f transparent; scrollbar-width: thin; }
 .packet-side { border-right: 1px solid var(--border); }
@@ -547,7 +568,8 @@ td.c-seen, td.c-pid { color: var(--text-2); }
 .packet-line { overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .packet-size, .packet-time { color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
 .packet-view { padding: 18px 20px; }
-.packet-view > div { margin-top: 18px; }
+.packet-view > :is(div, details) { margin-top: 18px; }
+.packet-view summary { width: fit-content; margin-bottom: 6px; border-radius: 4px; font-size: 14px; font-weight: 600; cursor: pointer; }
 .packet-view h3 { margin: 0 0 6px; font: 600 14px/1.5 var(--sans); }
 .packet-info { font-size: 14px; overflow-wrap: anywhere; }
 .packet-info:empty { display: none; }
