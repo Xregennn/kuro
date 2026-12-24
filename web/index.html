@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#141413">
+  <title>KURO: local network activity</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23262523'/%3E%3Cpath d='M9 7h5v1.4l-1.4.4v6.6L19.4 8.8l-1.5-.4V7h5.6v1.4l-1.7.4-5.5 5.5 6.3 8.9 1.5.4V25h-6.7v-1.4l1.3-.4-4.5-6.5-1.6 1.6v4.9l1.5.4V25H9v-1.4l1.2-.4V8.8L9 8.4z' fill='%23FAF9F5'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#flows-title" data-behind data-i18n="ui.skip_link">Skip to connections</a>
+
+  <header class="topbar" data-behind>
+    <div class="topbar-inner">
+      <div class="brand">
+        <h1 class="wordmark" translate="no">KURO</h1>
+        <p class="pill" id="connection" data-state="connecting" role="status">
+          <span class="pill-dot" aria-hidden="true"></span>
+          <span id="connection-text" data-i18n="ui.connection.connecting">Connecting</span>
+          <span id="connection-mode" class="pill-mode" translate="no" hidden></span>
+        </p>
+      </div>
+      <div class="controls">
+        <div class="segmented" role="group" aria-label="Language" data-i18n-aria-label="ui.language" translate="no">
+          <button type="button" class="segment" data-lang="en" lang="en" aria-label="English (EN)" aria-pressed="true">EN</button>
+          <button type="button" class="segment" data-lang="tr" lang="tr" aria-label="Türkçe (TR)" aria-pressed="false">TR</button>
+          <button type="button" class="segment" data-lang="de" lang="de" aria-label="Deutsch (DE)" aria-pressed="false">DE</button>
+        </div>
+        <button type="button" class="button" id="pause">
+          <svg class="icon icon-pause" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5v9M11 3.5v9"/></svg>
+          <svg class="icon icon-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.2v9.6L12.5 8z"/></svg>
+          <span id="pause-text" data-i18n="ui.action.pause">Pause</span>
+        </button>
+        <div class="export-group" role="group" aria-labelledby="export-label" data-i18n-title="ui.export.scope_hint">
+          <span class="control-label" id="export-label" data-i18n="ui.export.all_flows">Export all connections</span>
+          <a class="button" href="/api/export?format=json&amp;kind=flows" download aria-label="Connections as JSON" data-i18n-aria-label="ui.export.flows_json"><span translate="no">JSON</span></a>
+          <a class="button" href="/api/export?format=csv&amp;kind=flows" download aria-label="Connections as CSV" data-i18n-aria-label="ui.export.flows_csv"><span translate="no">CSV</span></a>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="notice" id="lost" role="status" data-behind><p id="lost-text" hidden></p></div>
+
+    <div class="context" data-behind>
+      <p class="context-note" id="mode-note"></p>
+      <p class="context-meta" id="updated"></p>
+    </div>
+
+    <section class="kpis" aria-labelledby="kpi-title" data-behind>
+      <h2 class="visually-hidden" id="kpi-title" data-i18n="ui.kpi.label">Summary</h2>
+      <dl class="kpi-grid">
+        <div class="kpi">
+          <dt data-i18n="ui.kpi.processes">Active processes</dt>
+          <dd class="kpi-value" id="kpi-processes">–</dd>
+          <dd class="kpi-hint" data-i18n="ui.kpi.processes_hint">With at least one open socket</dd>
+        </div>
+        <div class="kpi">
+          <dt data-i18n="ui.kpi.locked_ports">Locked ports</dt>
+          <dd class="kpi-value" id="kpi-ports">–</dd>
+          <dd class="kpi-hint" data-i18n="ui.kpi.locked_ports_hint">Held by a process that is listening on or bound to them</dd>
+        </div>
+        <div class="kpi">
+          <dt data-i18n="ui.kpi.packets">Packets per second</dt>
+          <dd class="kpi-value" id="kpi-packets">–</dd>
+          <dd class="kpi-hint" id="kpi-packets-hint"></dd>
+        </div>
+        <div class="kpi">
+          <dt data-i18n="ui.kpi.alerts">Active alerts</dt>
+          <dd class="kpi-value" id="kpi-alerts">–</dd>
+          <dd class="kpi-hint" data-i18n="ui.kpi.alerts_hint">Raised by your rules</dd>
+        </div>
+      </dl>
+    </section>
+
+    <div class="workspace" id="workspace">
+      <section class="panel flows" aria-labelledby="flows-title" data-behind>
+        <div class="panel-head">
+          <h2 id="flows-title" tabindex="-1" data-i18n="ui.flows.title">Connections</h2>
+          <p class="panel-meta" id="flow-count"></p>
+        </div>
+        <form class="filters" id="filters" role="search" aria-label="Filter connections" data-i18n-aria-label="ui.filter.label">
+          <div class="field field-search">
+            <label class="visually-hidden" for="search" data-i18n="ui.filter.search">Search</label>
+            <svg class="icon field-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 11.2 14 14M7 12.5a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11z"/></svg>
+            <input id="search" name="q" type="search" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="200" placeholder="Process, PID, address or port" data-i18n-placeholder="ui.filter.search_placeholder">
+          </div>
+          <fieldset class="segmented">
+            <legend class="visually-hidden" data-i18n="ui.filter.protocol">Protocol</legend>
+            <label class="segment"><input type="radio" name="proto" value="" checked><span data-i18n="ui.filter.all">All</span></label>
+            <label class="segment"><input type="radio" name="proto" value="TCP"><span translate="no">TCP</span></label>
+            <label class="segment"><input type="radio" name="proto" value="UDP"><span translate="no">UDP</span></label>
+            <label class="segment"><input type="radio" name="proto" value="DNS"><span translate="no">DNS</span></label>
+          </fieldset>
+          <div class="field field-state">
+            <label class="control-label" for="state" data-i18n="ui.filter.state">State</label>
+            <select id="state" name="state" autocomplete="off">
+              <option value="" data-i18n="ui.filter.all">All</option>
+            </select>
+          </div>
+          <button type="button" class="button button-quiet" id="clear-filters" data-i18n="ui.filter.clear" hidden>Clear filters</button>
+        </form>
+        <div class="table-scroll" id="table-scroll">
+          <table id="flow-table" aria-labelledby="flows-title">
+            <thead>
+              <tr id="flow-head">
+                <th scope="col" class="c-process" data-sort="process"></th>
+                <th scope="col" class="c-pid" data-sort="pid"></th>
+                <th scope="col" class="c-protocol" data-sort="protocol"></th>
+                <th scope="col" class="c-local" data-sort="local"></th>
+                <th scope="col" class="c-remote" data-sort="remote"></th>
+                <th scope="col" class="c-state" data-sort="state"></th>
+                <th scope="col" class="c-bytes" data-sort="bytes"></th>
+                <th scope="col" class="c-seen" data-sort="last_seen"></th>
+              </tr>
+            </thead>
+            <tbody id="flow-rows"></tbody>
+          </table>
+          <p class="empty" id="flow-empty" data-i18n="ui.flows.loading">Loading connections…</p>
+          <div class="more" id="flow-more" hidden><button type="button" class="button"></button></div>
+        </div>
+      </section>
+
+      <div class="scrim" id="scrim" hidden></div>
+      <aside class="panel drawer" id="drawer" aria-labelledby="drawer-title" hidden>
+        <div class="drawer-head">
+          <div class="drawer-heading">
+            <p class="drawer-kicker" id="drawer-kicker" data-i18n="ui.drawer.title">Connection details</p>
+            <h2 id="drawer-title" tabindex="-1" translate="no"></h2>
+          </div>
+          <button type="button" class="button button-icon" id="drawer-close" aria-label="Close details" data-i18n-aria-label="ui.drawer.close">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+        <div class="drawer-body" id="drawer-body">
+          <p class="drawer-ended" id="drawer-ended" role="status"></p>
+          <dl class="details">
+            <div class="detail detail-third"><dt data-i18n="ui.drawer.protocol">Protocol</dt><dd id="d-protocol"></dd></div>
+            <div class="detail detail-third"><dt data-i18n="ui.drawer.pid">PID</dt><dd id="d-pid" class="mono" translate="no"></dd></div>
+            <div class="detail detail-third"><dt data-i18n="ui.drawer.state">State</dt><dd id="d-state" class="mono" translate="no"></dd></div>
+            <div class="detail"><dt data-i18n="ui.drawer.source">Source</dt><dd id="d-source" class="mono" translate="no"></dd></div>
+            <div class="detail"><dt data-i18n="ui.drawer.destination">Destination</dt><dd id="d-destination" class="mono" translate="no"></dd></div>
+            <div class="detail"><dt data-i18n="ui.drawer.executable">Executable</dt><dd id="d-exe" class="mono" translate="no"></dd></div>
+            <div class="detail detail-half"><dt data-i18n="ui.drawer.first_seen">First seen</dt><dd id="d-first" class="num"></dd></div>
+            <div class="detail detail-half"><dt data-i18n="ui.drawer.last_seen">Last seen</dt><dd id="d-last" class="num"></dd></div>
+          </dl>
+          <dl class="details" id="d-traffic">
+            <div class="detail detail-half"><dt data-i18n="ui.drawer.bytes">Bytes</dt><dd id="d-bytes" class="num"></dd></div>
+            <div class="detail detail-half"><dt data-i18n="ui.drawer.byte_rate">Transfer rate</dt><dd id="d-rate" class="num"></dd></div>
+            <div class="detail"><dt data-i18n="ui.drawer.packets">Packets</dt><dd id="d-packets" class="num"></dd></div>
+            <div class="detail"><dt data-i18n="ui.drawer.dns_query">DNS query</dt><dd id="d-dns" class="mono" translate="no"></dd></div>
+            <div class="detail"><dt data-i18n="ui.drawer.hex_preview">Hex preview (first 64 bytes)</dt><dd><pre id="d-hex" class="hex" translate="no"></pre></dd></div>
+          </dl>
+          <div class="unavailable" id="d-unavailable" hidden>
+            <h3 data-i18n="ui.drawer.unavailable">Not available in socket mode</h3>
+            <p data-i18n="ui.drawer.unavailable_hint"></p>
+          </div>
+        </div>
+        <div class="drawer-foot" role="group" aria-labelledby="drawer-export-label">
+          <span class="control-label" id="drawer-export-label" data-i18n="ui.drawer.export">Export this connection</span>
+          <span class="button-pair" id="drawer-export">
+            <a class="button" id="drawer-json" download translate="no">JSON</a>
+            <a class="button" id="drawer-csv" download translate="no">CSV</a>
+          </span>
+        </div>
+      </aside>
+    </div>
+
+    <section class="panel alerts" aria-labelledby="alerts-title" data-behind>
+      <div class="panel-head">
+        <h2 id="alerts-title" tabindex="-1" data-i18n="ui.alerts.title">Alerts</h2>
+        <div class="export-group" role="group" aria-labelledby="alerts-export-label">
+          <span class="control-label" id="alerts-export-label" data-i18n="ui.alerts.export">Export alerts</span>
+          <a class="button" href="/api/export?format=json&amp;kind=alerts" download aria-label="Alerts as JSON" data-i18n-aria-label="ui.export.alerts_json"><span translate="no">JSON</span></a>
+          <a class="button" href="/api/export?format=csv&amp;kind=alerts" download aria-label="Alerts as CSV" data-i18n-aria-label="ui.export.alerts_csv"><span translate="no">CSV</span></a>
+        </div>
+      </div>
+      <ul class="alert-list" id="alert-list"></ul>
+      <p class="empty" id="alert-empty" data-i18n="ui.alerts.loading">Loading alerts…</p>
+      <div class="more" id="alert-more" hidden><button type="button" class="button"></button></div>
+    </section>
+  </main>
+
+  <footer class="footer" data-behind>
+    <p data-i18n="ui.footer.local">Everything stays on this computer.</p>
+    <p id="uptime"></p>
+  </footer>
+
+  <p class="visually-hidden" id="announcer" aria-live="polite"></p>
+  <noscript><p class="noscript">KURO needs JavaScript to show live data.</p></noscript>
+</body>
+</html>

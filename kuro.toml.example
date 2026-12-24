@@ -1,0 +1,86 @@
+# KURO configuration. Every value below is the default.
+# Run `kuro setup` to create kuro.toml from this file, or copy it by hand.
+# Unknown keys are rejected so that typos do not go unnoticed.
+
+# Language of the CLI and the dashboard: "en", "tr" or "de".
+# --lang takes precedence. Remove this line to let KURO_LANG decide.
+language = "en"
+
+[capture]
+# "auto":   capture packets when possible, otherwise use socket mode
+# "socket": read the system connection table; needs no driver
+# "pcap":   ask for packet capture; still falls back to socket mode if unavailable
+mode = "auto"
+# Interface to capture on. Empty selects one automatically.
+interface = ""
+# Maximum bytes read from each packet.
+snaplen = 65535
+# Also capture traffic that is not addressed to this computer.
+promiscuous = false
+# How long a flow stays visible after it was last seen, in seconds.
+retention_secs = 60
+# Maximum number of flows kept in memory.
+max_flows = 2000
+
+[daemon]
+# Time between updates in milliseconds. Minimum 250.
+interval_ms = 1000
+# JSONL history of flows and alerts.
+log_path = "kuro.jsonl"
+# At this size in MB the log is rotated once, to <name>.1.jsonl.
+max_log_mb = 50
+
+[web]
+# Loopback addresses only. Any other address is rejected.
+host = "127.0.0.1"
+port = 8787
+# Empty serves the dashboard built into the binary.
+# Set a directory to serve the files from disk during development.
+assets_dir = ""
+
+[rules]
+# Seconds before the same rule can alert again for the same subject.
+cooldown_secs = 300
+
+# severity is "info", "warning" or "critical" in every rule.
+
+# A process connects to an address outside the local network.
+[rules.external_ip]
+enabled = true
+severity = "warning"
+# Networks that never trigger this rule, for example ["192.0.2.0/24", "2001:db8::/32"].
+allow_cidrs = []
+# Executable names that never trigger this rule. Case does not matter.
+allow_processes = [
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "svchost.exe",
+]
+
+# A flow transfers more than this many bytes per second. Needs packet capture.
+[rules.high_byte_rate]
+enabled = true
+severity = "warning"
+bytes_per_sec = 10000000
+
+# A process listens on or connects to one of these ports.
+[rules.watched_ports]
+enabled = true
+severity = "critical"
+ports = [21, 23, 3389, 4444, 5900, 6667]
+
+# A DNS query has an unusually long or random-looking name. Needs packet capture.
+[rules.dns_anomaly]
+enabled = true
+severity = "warning"
+# Longest accepted full name, in characters.
+max_name_len = 80
+# Longest accepted part between two dots, in characters.
+max_label_len = 40
+# Shannon entropy in bits per character. Lower values alert more often.
+entropy_threshold = 4.0

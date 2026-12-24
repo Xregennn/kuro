@@ -1,0 +1,7 @@
+/target
+CLAUDE.md
+*.log
+*.jsonl
+*.pcap
+kuro.toml
+exports/
