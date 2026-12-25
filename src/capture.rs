@@ -99,6 +99,9 @@ pub struct Packet {
     /// Where the application data starts and ends, from the IP header.
     #[serde(skip)]
     pub payload: std::ops::Range<usize>,
+    /// Length of the IP headers.
+    #[serde(skip)]
+    pub header_len: usize,
 }
 
 const fn default_transport() -> Transport {
@@ -249,6 +252,7 @@ pub fn parse_packet(data: &[u8], link: LinkType) -> Option<Packet> {
         flags,
         seq,
         payload: start..start + content.len(),
+        header_len: (payload.payload.as_ptr() as usize).saturating_sub(ip.as_ptr() as usize),
     })
 }
 
@@ -730,6 +734,7 @@ mod live {
                             len,
                             flags: packet.flags,
                             payload_at: packet.payload.start,
+                            header_len: packet.header_len,
                             // Short frames are padded; the padding is not data.
                             data: ip[..packet.payload.end].into(),
                         };

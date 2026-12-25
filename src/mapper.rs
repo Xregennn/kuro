@@ -45,6 +45,9 @@ pub struct Flow {
     pub byte_rate: Option<f64>,
     pub dns_query: Option<String>,
     pub hex_preview: Option<String>,
+    /// Web requests read from this connection.
+    #[serde(default)]
+    pub requests: Option<u32>,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
 }
@@ -112,6 +115,17 @@ impl ProcessCache {
     pub fn known(&self) -> &HashMap<u32, ProcessInfo> {
         &self.known
     }
+}
+
+/// Whether a process with this number exists.
+pub fn is_running(pid: u32) -> bool {
+    let Ok(mut system) = System::new() else {
+        return true;
+    };
+    let pid = Pid::from_u32(pid);
+    let kind = ProcessRefreshKind::nothing();
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
+    system.process(pid).is_some()
 }
 
 /// Distinct processes that own a socket.
@@ -543,6 +557,7 @@ fn new_flow(
         exe_path: None,
         service: None,
         remote_host: None,
+        requests: None,
         packets: None,
         bytes: None,
         byte_rate: None,

@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -32,13 +33,22 @@ pub struct StoredPacket {
     pub flags: u8,
     /// Where the application data starts in `data`.
     pub payload_at: usize,
-    /// The packet from its IP header.
-    pub data: Box<[u8]>,
+    /// Where the TCP or UDP header starts in `data`.
+    pub header_len: usize,
+    /// The packet from its IP header. Shared, so that copies are cheap.
+    pub data: Arc<[u8]>,
 }
 
 impl StoredPacket {
     pub fn payload(&self) -> &[u8] {
         self.data.get(self.payload_at..).unwrap_or_default()
+    }
+
+    /// Sequence and acknowledgement number of a TCP packet.
+    pub fn tcp_numbers(&self) -> Option<(u32, u32)> {
+        let numbers = self.data.get(self.header_len + 4..self.header_len + 12)?;
+        let number = |at: usize| numbers[at..at + 4].try_into().ok().map(u32::from_be_bytes);
+        Some((number(0)?, number(4)?))
     }
 }
 
@@ -80,6 +90,13 @@ impl PacketStore {
         let first = self.packets.front()?.seq;
         self.packets
             .get(usize::try_from(seq.checked_sub(first)?).ok()?)
+    }
+
+    /// Copies of the packets with a higher number, oldest first.
+    pub fn since(&self, seq: u64) -> Vec<StoredPacket> {
+        let first = self.packets.front().map_or(0, |packet| packet.seq);
+        let skip = usize::try_from((seq + 1).saturating_sub(first)).unwrap_or(usize::MAX);
+        self.packets.iter().skip(skip).cloned().collect()
     }
 
     /// Packets of a connection, newest first, with whether each was sent from
@@ -535,6 +552,7 @@ mod tests {
             len: 20 + payload.len() as u32,
             flags: 0x18,
             payload_at: 20,
+            header_len: 20,
             data: [&[0x45; 20], payload].concat().into(),
         }
     }

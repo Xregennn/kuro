@@ -10,9 +10,10 @@ KURO shows which processes on your computer are using the network. It collects c
 - Shows the names of remote servers, learned from DNS, TLS and HTTP traffic
 - Explains in plain language what a connection is doing, step by step
 - Opens any connection down to its packets: text, hex and headers, with a `.pcap` download for Wireshark
+- Lists web requests with headers and content, including HTTPS from a separate browser window you open for it
 - Charts traffic live and groups it by app
 - Lists locked ports: ports held by a process that is listening on or bound to them
-- Raises alerts from rules you configure: external addresses, high transfer rates, watched ports and unusual DNS queries
+- Raises alerts from rules you configure: external addresses, high transfer rates, watched ports, unusual DNS queries and passwords sent without encryption
 - Keeps a local JSONL history and exports to JSON or CSV
 - Speaks English, Turkish and German in both the CLI and the dashboard
 
@@ -76,7 +77,8 @@ KURO captures packets when Npcap is installed and uses socket mode otherwise. Yo
 | Bytes and packets per connection | Yes | No |
 | Server names and DNS queries | Yes | No |
 | Packet contents and `.pcap` download | Yes | No |
-| High transfer rate and DNS rules | Active | Inactive |
+| Web requests | Yes | No |
+| High transfer rate, DNS and exposed password rules | Active | Inactive |
 
 **Packet capture** covers the main network interface and, on Windows, connections between programs on the same computer. If the interface cannot be opened, KURO falls back to socket mode and the dashboard states the reason.
 
@@ -87,7 +89,13 @@ To build without capture support, use `cargo build --release --no-default-featur
 ### What you can read in a packet
 
 - **Unencrypted traffic**, such as HTTP and DNS, is shown as text.
-- **Encrypted traffic**, such as HTTPS, stays encrypted. KURO shows the server name and the raw bytes, but it cannot read the content and does not try to break the encryption.
+- **Encrypted traffic**, such as HTTPS, stays encrypted. KURO shows the server name and the raw bytes. It does not break the encryption and can only read connections whose keys it has been given.
+
+### Reading HTTPS requests
+
+In the **Requests** view, **Open readable browser** starts a separate Chrome, Edge, Brave or Chromium window with an empty profile. That window shares its connection keys with KURO, so its requests appear in the list with headers and content. You can save them as a HAR file or copy one as a cURL command. Your normal browser is not touched, and the profile and keys are deleted when the window or KURO closes.
+
+For your own programs, set `key_log` under `[contents]` to the file they write through `SSLKEYLOGFILE`.
 
 ### Connections without a process
 
@@ -101,6 +109,7 @@ Very short connections can end before the system reports who opened them. KURO c
 |---|---|
 | `language` | Interface language |
 | `[capture]` | Mode, interface, retention, flow limit and memory for packet contents |
+| `[contents]` | Memory for web requests, browser and key log |
 | `[daemon]` | Update interval, log path and log size |
 | `[web]` | Loopback address, port and optional asset directory |
 | `[rules]` | Alert cooldown, plus one subsection per rule |
@@ -122,12 +131,13 @@ The dashboard has its own language switcher. Translations live in `locales/`, an
 
 - **Loopback only.** The server binds to a loopback address. The configuration rejects any other host.
 - **Request checks.** Requests with a foreign `Host` header and WebSocket connections from a foreign `Origin` are refused, which guards against DNS rebinding and other websites reading your data.
-- **Read-only API.** The HTTP interface accepts only `GET` and cannot change settings or connections.
-- **No telemetry.** KURO makes no external requests. The dashboard loads no fonts, scripts or images from elsewhere.
+- **Nearly read-only API.** The HTTP interface cannot change settings or connections. Its only two actions open the readable browser and clear the request list, and other websites cannot trigger them.
+- **No telemetry.** KURO makes no external requests of its own. The dashboard loads no fonts, scripts or images from elsewhere.
 - **Packet contents stay in memory.** They are never written to the log, the oldest are dropped at 64 MB, and all are gone when KURO stops. Set `packet_memory_mb = 0` to keep none. A `.pcap` file is only created when you download it, and it can contain passwords from unencrypted traffic.
+- **Web requests stay in memory** too, up to 64 MB. They can contain passwords and session cookies, so take care with saved HAR files and cURL commands. Set `memory_mb = 0` under `[contents]` to turn this off.
 - **Local files.** History is stored unencrypted in `kuro.jsonl`. The log and exports contain process names and IP addresses, so review them before sharing.
 
-There is no login: any program running on your computer can read the dashboard, including packet contents, while KURO is running. Capture traffic only on networks where you are allowed to.
+There is no login: any program running on your computer can read the dashboard, including packet contents and web requests, while KURO is running. Capture traffic only on networks where you are allowed to.
 
 ## Project layout
 
@@ -144,6 +154,12 @@ kuro/
 │   ├── capture.rs        Packet parsing, capture and socket fallback
 │   ├── npcap.rs          Npcap, loaded at run time
 │   ├── packets.rs        Packet memory, decoding and pcap files
+│   ├── requests.rs       Web requests, rebuilt from packets
+│   ├── tls.rs            TLS decryption with known keys
+│   ├── http.rs           HTTP/1, HTTP/2 and WebSocket
+│   ├── hpack.rs          HTTP/2 header compression
+│   ├── contents.rs       Bodies and HAR files
+│   ├── browser.rs        The readable browser window
 │   ├── owners.rs         Socket owners and Windows services
 │   ├── mapper.rs         Flow, process and port mapping
 │   ├── rules.rs          Alert rules

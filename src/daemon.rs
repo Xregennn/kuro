@@ -23,6 +23,7 @@ use crate::i18n::{Lang, LocalizedError};
 use crate::mapper::{Flow, Mapper, Observation, locked_ports, socket_pids};
 use crate::owners::{Owners, Sample};
 use crate::packets::PacketStore;
+use crate::requests::{Reader, flow_ends, lock};
 use crate::rules::{Alert, RuleEngine};
 
 /// Alerts kept for the dashboard.
@@ -91,6 +92,7 @@ struct Collector {
     mapper: Mapper,
     owners: Owners,
     store: SharedStore,
+    reader: Arc<Reader>,
     history: VecDeque<TrafficPoint>,
     rules: RuleEngine,
     networks: Option<Networks>,
@@ -112,6 +114,7 @@ impl Collector {
             Ok(source) => (Some(source), None),
             Err(note) => (None, Some(note)),
         };
+        let reader = Reader::start(&store, &config.contents);
         let now = Instant::now();
         Self {
             lang,
@@ -120,6 +123,7 @@ impl Collector {
             mapper: Mapper::new(config.capture.retention_secs, config.capture.max_flows),
             owners,
             store,
+            reader,
             history: VecDeque::new(),
             rules: RuleEngine::new(&config.rules, lang),
             networks: Networks::new_with_refreshed_list().ok(),
@@ -199,6 +203,19 @@ impl Collector {
         for (flow, name) in self.mapper.more_dns_queries() {
             alerts.extend(self.rules.evaluate_dns(flow, name, now));
         }
+        let mut flows = self.mapper.flows();
+        let exposed = {
+            let mut requests = lock(&self.reader.requests);
+            requests.match_flows(&mut flows);
+            requests.take_exposed()
+        };
+        for found in exposed {
+            // Without the flow the connection is already forgotten.
+            let flow = (flows.iter()).find(|flow| flow_ends(flow) == Some(found.ends));
+            if let Some(flow) = flow {
+                alerts.extend(self.rules.exposed_password(flow, &found.host, now));
+            }
+        }
         for alert in &alerts {
             self.alerts.push_front(alert.clone());
         }
@@ -225,7 +242,7 @@ impl Collector {
                     active_alerts: self.rules.active_count(now),
                 },
             },
-            flows: self.mapper.flows(),
+            flows,
             alerts: self.alerts.iter().cloned().collect(),
             history: Arc::new(self.history.iter().copied().collect()),
         };
@@ -258,6 +275,12 @@ impl Collector {
     }
 }
 
+impl Drop for Collector {
+    fn drop(&mut self) {
+        self.reader.close();
+    }
+}
+
 fn count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
@@ -277,6 +300,7 @@ pub fn collect_once(config: &Config, lang: Lang) -> Result<Snapshot> {
 /// The running collector. Dropping it stops the loop and flushes the log.
 pub struct Daemon {
     store: SharedStore,
+    reader: Arc<Reader>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
     stop: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -295,6 +319,7 @@ impl Daemon {
         let interval = Duration::from_millis(config.daemon.interval_ms);
         let mut collector = Collector::new(config, lang);
         let store = Arc::clone(&collector.store);
+        let reader = Arc::clone(&collector.reader);
         let mut log = JsonlLog::new(
             &config.daemon.log_path,
             config.daemon.max_log_mb.saturating_mul(1024 * 1024),
@@ -337,6 +362,7 @@ impl Daemon {
             })?;
         Ok(Self {
             store,
+            reader,
             snapshots,
             stop: Some(stop),
             thread: Some(thread),
@@ -346,6 +372,11 @@ impl Daemon {
     /// The captured packet contents.
     pub fn packets(&self) -> SharedStore {
         Arc::clone(&self.store)
+    }
+
+    /// The web requests read from them.
+    pub fn reader(&self) -> Arc<Reader> {
+        Arc::clone(&self.reader)
     }
 
     /// Follows the snapshots.
@@ -484,6 +515,7 @@ mod tests {
             exe_path: None,
             service: None,
             remote_host: None,
+            requests: None,
             packets: None,
             bytes: None,
             byte_rate: None,

@@ -136,6 +136,29 @@ impl RuleEngine {
         )
     }
 
+    /// Reports a password that was sent without encryption.
+    pub fn exposed_password(
+        &mut self,
+        flow: &Flow,
+        host: &str,
+        now: DateTime<Utc>,
+    ) -> Option<Alert> {
+        let rule = &self.cfg.exposed_password;
+        if !rule.enabled {
+            return None;
+        }
+        let severity = rule.severity;
+        self.raise(
+            "exposed_password",
+            "alert.exposed_password",
+            severity,
+            format!("{}|{}", who(flow), host.to_lowercase()),
+            flow,
+            &[("host", host)],
+            now,
+        )
+    }
+
     /// Subjects that raised an alert within the cooldown window.
     pub fn active_count(&self, now: DateTime<Utc>) -> u32 {
         let active = self.raised.values().filter(|at| now - **at < self.cooldown);
@@ -359,6 +382,7 @@ mod tests {
             exe_path: None,
             service: None,
             remote_host: None,
+            requests: None,
             packets: None,
             bytes: None,
             byte_rate: None,

@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -15,7 +15,7 @@ use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -28,7 +28,9 @@ use crate::config::Config;
 use crate::daemon::Snapshot;
 use crate::export;
 use crate::i18n::{self, Lang, LocalizedError};
-use crate::packets::{self, Kind, PacketStore, StoredPacket};
+use crate::packets::{self, Kind, StoredPacket};
+use crate::requests::{Entry, Reader, lock};
+use crate::{browser, contents};
 
 const INDEX: &str = include_str!("../web/index.html");
 const STYLES: &str = include_str!("../web/styles.css");
@@ -69,6 +71,7 @@ const MAX_INCOMING: usize = 4096;
 struct App {
     rx: watch::Receiver<Arc<Snapshot>>,
     store: SharedStore,
+    reader: Arc<Reader>,
     stop: watch::Receiver<bool>,
 }
 
@@ -100,12 +103,21 @@ pub async fn serve(
     listener: TcpListener,
     rx: watch::Receiver<Arc<Snapshot>>,
     store: SharedStore,
+    reader: Arc<Reader>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let (stop_tx, stop) = watch::channel(false);
     let mut stopped = stop.clone();
     let mut graceful = stop.clone();
-    let app = router(&cfg, App { rx, store, stop });
+    let app = router(
+        &cfg,
+        App {
+            rx,
+            store,
+            reader,
+            stop,
+        },
+    );
     tokio::spawn(async move {
         shutdown.await;
         stop_tx.send_replace(true);
@@ -146,6 +158,12 @@ fn router(cfg: &Config, app: App) -> Router {
         .route("/api/packets", get(list_packets))
         .route("/api/packet", get(show_packet))
         .route("/api/pcap", get(download_packets))
+        .route("/api/requests", get(list_requests))
+        .route("/api/request", get(show_request))
+        .route("/api/body", get(download_body))
+        .route("/api/har", get(download_har))
+        .route("/api/browser", post(open_window))
+        .route("/api/clear", post(clear_requests))
         .route("/ws", get(websocket));
     let router = if cfg.web.assets_dir.is_empty() {
         router
@@ -160,10 +178,27 @@ fn router(cfg: &Config, app: App) -> Router {
     router.layer(middleware::from_fn(guard)).with_state(app)
 }
 
-/// Rejects foreign hosts and anything but reads, and sets the security headers.
+/// The only paths that change something, and the header they require. A page
+/// of another site cannot send it without permission, which is never given.
+const ACTIONS: [&str; 2] = ["/api/browser", "/api/clear"];
+const ACTION_HEADER: &str = "x-kuro";
+
+fn is_allowed_action(request: &Request) -> bool {
+    *request.method() == Method::POST && ACTIONS.contains(&request.uri().path())
+}
+
+/// Rejects foreign hosts and actions from other sites, and sets the security
+/// headers. Everything but the few actions is read-only.
 async fn guard(request: Request, next: Next) -> Response {
     let mut response = if !is_local_host(request.headers()) {
         StatusCode::FORBIDDEN.into_response()
+    } else if is_allowed_action(&request) {
+        let headers = request.headers();
+        if is_same_origin(headers) && headers.contains_key(ACTION_HEADER) {
+            next.run(request).await
+        } else {
+            StatusCode::FORBIDDEN.into_response()
+        }
     } else if !matches!(*request.method(), Method::GET | Method::HEAD) {
         (
             StatusCode::METHOD_NOT_ALLOWED,
@@ -214,7 +249,7 @@ fn is_loopback_authority(authority: &str) -> bool {
             || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
-/// Whether a WebSocket comes from the dashboard itself. Browsers always send
+/// Whether a WebSocket or an action comes from the dashboard itself. Browsers always send
 /// `Origin`; programs that are not browsers may leave it out.
 fn is_same_origin(headers: &HeaderMap) -> bool {
     if !headers.contains_key(header::ORIGIN) {
@@ -382,10 +417,6 @@ fn with_packets<T>(
     Ok(read(&mut packets))
 }
 
-fn lock(store: &SharedStore) -> MutexGuard<'_, PacketStore> {
-    store.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// The most recent packets of a flow, oldest first.
 async fn list_packets(State(app): State<App>, Query(query): Query<PacketQuery>) -> Response {
     let rows = with_packets(&app, &query.id, |packets| {
@@ -425,7 +456,7 @@ async fn show_packet(State(app): State<App>, Query(query): Query<SeqQuery>) -> R
     };
     let (kind, info) = packets::describe(&packet);
     let mut hex = String::with_capacity(packet.data.len() * 2);
-    for byte in &packet.data {
+    for byte in packet.data.iter() {
         let _ = write!(hex, "{byte:02x}");
     }
     json(&PacketContents {
@@ -455,6 +486,117 @@ async fn download_packets(State(app): State<App>, Query(query): Query<PacketQuer
     file.map_or_else(IntoResponse::into_response, |file| {
         (headers, file).into_response()
     })
+}
+
+#[derive(Deserialize)]
+struct AfterQuery {
+    #[serde(default)]
+    after: u64,
+}
+
+/// The requests that are new or have changed.
+async fn list_requests(State(app): State<App>, Query(query): Query<AfterQuery>) -> Response {
+    let window = app.reader.is_window_open();
+    json(&contents::list(
+        &lock(&app.reader.requests),
+        query.after,
+        window,
+    ))
+}
+
+#[derive(Deserialize)]
+struct RequestQuery {
+    id: u64,
+}
+
+/// Unpacking a body can take a moment, so it runs beside the other answers.
+async fn with_request(
+    app: App,
+    id: u64,
+    read: impl FnOnce(&Entry) -> Response + Send + 'static,
+) -> Response {
+    let task = tokio::task::spawn_blocking(move || {
+        let requests = lock(&app.reader.requests);
+        (requests.get(id)).map_or_else(|| StatusCode::NOT_FOUND.into_response(), read)
+    });
+    (task.await).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Headers and bodies of one request.
+async fn show_request(State(app): State<App>, Query(query): Query<RequestQuery>) -> Response {
+    with_request(app, query.id, move |entry| {
+        json(&contents::detail(query.id, entry))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct BodyQuery {
+    id: u64,
+    /// The body that was sent instead of the one received.
+    #[serde(default)]
+    sent: bool,
+}
+
+fn attachment(content_type: &str, name: &str, data: Vec<u8>) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, content_type.to_owned()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        ),
+    ];
+    (headers, data).into_response()
+}
+
+/// One body as a file. It is never served under its own type, which could
+/// make the browser run it.
+async fn download_body(State(app): State<App>, Query(query): Query<BodyQuery>) -> Response {
+    with_request(app, query.id, move |entry| {
+        let (name, message) = if query.sent {
+            ("request", &entry.exchange.request)
+        } else {
+            ("response", &entry.exchange.response)
+        };
+        let name = format!("kuro-{name}-{}.{}", query.id, contents::extension(message));
+        attachment("application/octet-stream", &name, message.unpacked())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct HarQuery {
+    id: Option<u64>,
+}
+
+/// All requests, or one, as an HTTP Archive.
+async fn download_har(State(app): State<App>, Query(query): Query<HarQuery>) -> Response {
+    let task = tokio::task::spawn_blocking(move || {
+        let requests = lock(&app.reader.requests);
+        let wanted =
+            (requests.iter()).filter(|(id, _)| query.id.is_none_or(|wanted| wanted == *id));
+        serde_json::to_vec(&contents::har(wanted.map(|(_, entry)| entry)))
+    });
+    let Ok(Ok(data)) = task.await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let name = format!("kuro-{}.har", Utc::now().format("%Y%m%d-%H%M%S"));
+    attachment(JSON, &name, data)
+}
+
+async fn clear_requests(State(app): State<App>) -> StatusCode {
+    lock(&app.reader.requests).clear();
+    StatusCode::NO_CONTENT
+}
+
+/// Opens a browser window whose traffic can be read.
+async fn open_window(State(app): State<App>) -> StatusCode {
+    let task = tokio::task::spawn_blocking(move || app.reader.open_window());
+    match task.await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        Ok(Err(browser::Error::NotFound)) => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 async fn websocket(
@@ -523,6 +665,7 @@ mod tests {
     use crate::capture::CaptureMode;
     use crate::daemon::{Kpis, Status};
     use crate::mapper::Flow;
+    use crate::packets::PacketStore;
 
     fn snapshot() -> Snapshot {
         let now = Utc::now();
@@ -551,6 +694,7 @@ mod tests {
                 exe_path: None,
                 service: None,
                 remote_host: None,
+                requests: None,
                 packets: None,
                 bytes: None,
                 byte_rate: None,
@@ -576,10 +720,15 @@ mod tests {
                 len: 40,
                 flags: 0,
                 payload_at: 0,
+                header_len: 0,
                 data: payload.as_bytes().into(),
             });
         }
         Arc::new(std::sync::Mutex::new(store))
+    }
+
+    fn reader() -> Arc<Reader> {
+        Reader::start(&store(), &Config::default().contents)
     }
 
     struct Server {
@@ -597,7 +746,14 @@ mod tests {
         let (tx, rx) = watch::channel(Arc::new(snapshot()));
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let shutdown = async { drop(stopped.await) };
-        let task = tokio::spawn(serve(Arc::new(cfg), listener, rx, store(), shutdown));
+        let task = tokio::spawn(serve(
+            Arc::new(cfg),
+            listener,
+            rx,
+            store(),
+            reader(),
+            shutdown,
+        ));
         Server {
             port,
             stop,

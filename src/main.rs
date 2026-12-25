@@ -3,17 +3,23 @@
 //! The terminal only sets up, starts and queries KURO; everything else happens
 //! in the dashboard. All output is localized.
 
+mod browser;
 mod capture;
 mod config;
+mod contents;
 mod daemon;
 mod export;
+mod hpack;
+mod http;
 mod i18n;
 mod mapper;
 #[cfg(all(windows, feature = "pcap"))]
 mod npcap;
 mod owners;
 mod packets;
+mod requests;
 mod rules;
+mod tls;
 mod web;
 
 use std::ffi::OsString;
@@ -406,6 +412,7 @@ fn run_web(path: &Path, args: &WebArgs, lang: Lang) -> Result<()> {
             listener,
             daemon.subscribe(),
             daemon.packets(),
+            daemon.reader(),
             async move {
                 let _ = stop.wait_for(|stop| *stop).await;
             },

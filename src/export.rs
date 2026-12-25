@@ -224,6 +224,7 @@ mod tests {
             exe_path: None,
             service: None,
             remote_host: None,
+            requests: None,
             packets: Some(2),
             bytes: Some(150),
             byte_rate: None,

@@ -21,6 +21,7 @@ pub struct Config {
     /// Unset lets `KURO_LANG` decide.
     pub language: Option<Lang>,
     pub capture: CaptureConfig,
+    pub contents: ContentsConfig,
     pub daemon: DaemonConfig,
     pub web: WebConfig,
     pub rules: RulesConfig,
@@ -63,6 +64,28 @@ impl Default for CaptureConfig {
             max_flows: 2_000,
             loopback: true,
             packet_memory_mb: 64,
+        }
+    }
+}
+
+/// The `[contents]` section.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContentsConfig {
+    /// Memory for web requests; 0 does not read them.
+    pub memory_mb: u64,
+    /// Browser for the readable window; empty selects one automatically.
+    pub browser: String,
+    /// A key log that the user's own programs write.
+    pub key_log: String,
+}
+
+impl Default for ContentsConfig {
+    fn default() -> Self {
+        Self {
+            memory_mb: 64,
+            browser: String::new(),
+            key_log: String::new(),
         }
     }
 }
@@ -136,6 +159,7 @@ pub struct RulesConfig {
     pub high_byte_rate: HighByteRateRule,
     pub watched_ports: WatchedPortsRule,
     pub dns_anomaly: DnsAnomalyRule,
+    pub exposed_password: ExposedPasswordRule,
 }
 
 impl Default for RulesConfig {
@@ -146,6 +170,7 @@ impl Default for RulesConfig {
             high_byte_rate: HighByteRateRule::default(),
             watched_ports: WatchedPortsRule::default(),
             dns_anomaly: DnsAnomalyRule::default(),
+            exposed_password: ExposedPasswordRule::default(),
         }
     }
 }
@@ -239,6 +264,23 @@ impl Default for DnsAnomalyRule {
             max_name_len: 80,
             max_label_len: 40,
             entropy_threshold: 4.0,
+        }
+    }
+}
+
+/// The `[rules.exposed_password]` section.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExposedPasswordRule {
+    pub enabled: bool,
+    pub severity: Severity,
+}
+
+impl Default for ExposedPasswordRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::Critical,
         }
     }
 }
@@ -478,6 +520,7 @@ impl Config {
                 0,
                 4_096,
             ),
+            ("contents.memory_mb", self.contents.memory_mb, 0, 4_096),
             ("daemon.max_log_mb", self.daemon.max_log_mb, 1, 1_048_576),
             ("web.port", u64::from(self.web.port), 1, 65_535),
             (
@@ -523,6 +566,14 @@ impl Config {
             return invalid(
                 "daemon.log_path",
                 &self.daemon.log_path.display(),
+                "error.expected.file",
+                String::new(),
+            );
+        }
+        if !self.contents.browser.is_empty() && !Path::new(&self.contents.browser).is_file() {
+            return invalid(
+                "contents.browser",
+                &self.contents.browser,
                 "error.expected.file",
                 String::new(),
             );

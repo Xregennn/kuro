@@ -44,6 +44,12 @@
     else if (node.getAttribute(name) !== value) node.setAttribute(name, value);
   };
   const setHidden = (node, hidden) => { if (node.hidden !== hidden) node.hidden = hidden; };
+  // An empty state is a short title and, where it helps, what to do or expect.
+  const setEmpty = (node, title, hint) => {
+    setText(node.firstElementChild, t(title));
+    setText(node.lastElementChild, hint ? t(hint) : "");
+    setHidden(node, false);
+  };
   const icon = (d) => {
     const ns = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(ns, "svg");
@@ -72,7 +78,7 @@
     alertLimit: ALERT_STEP,
     selectedId: null,
     selectedFlow: null,
-    mode: "flows", // or "apps"
+    mode: "flows", // or "apps", "requests"
   };
 
   /* ---------- Language ---------- */
@@ -109,6 +115,8 @@
       hour: unit("hour", 0),
       minute: unit("minute", 0),
       second: unit("second", 0),
+      millisecond: unit("millisecond", 0),
+      seconds: unit("second", 1),
       time: new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
       dateTime: new Intl.DateTimeFormat(lang, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" }),
       relative: new Intl.RelativeTimeFormat(lang, { numeric: "auto", style: "short" }),
@@ -395,24 +403,30 @@
     setHidden($("clear-filters"), !hasFilters());
     const empty = $("flow-empty");
     if (!state.view) {
-      setText(empty, t(state.link === "connecting" ? "ui.flows.loading" : "ui.flows.load_failed"));
-      setHidden(empty, false);
+      if (state.link === "connecting") setEmpty(empty, "ui.flows.loading");
+      else setEmpty(empty, "ui.flows.load_failed", "ui.flows.load_failed_hint");
       return;
     }
     $("flow-table").classList.toggle("no-bytes", isSocketMode());
     const apps = state.mode === "apps";
-    setHidden($("flow-table"), apps);
+    const reads = state.mode === "requests";
+    setHidden($("flow-table"), apps || reads);
     setHidden($("app-table"), !apps);
+    setHidden($("request-table"), !reads);
+    setHidden($("request-bar"), !reads);
+    $("filters").classList.toggle("is-requests", reads);
+    setAttr($("search"), "placeholder", t(reads ? "ui.requests.search_placeholder" : "ui.filter.search_placeholder"));
     for (const button of document.querySelectorAll("[data-view]")) {
       setAttr(button, "aria-pressed", String(button.dataset.view === state.mode));
     }
 
     const words = fold(state.filters.q).split(/\s+/).filter(Boolean);
+    setHidden($("flows-hint"), true);
+    if (reads) { renderRequests(words); return; }
     const found = state.view.flows.filter((flow) => matches(flow, words)).sort(compareFlows());
     if (apps) {
       renderApps(found);
-      setHidden(empty, found.length > 0);
-      if (!found.length) setText(empty, t(state.view.flows.length ? "ui.flows.no_match" : "ui.flows.empty"));
+      showNoFlows(found.length);
       setHidden($("flow-more"), true);
       return;
     }
@@ -443,9 +457,15 @@
     }
 
     setText($("flow-count"), countText(found.length));
-    setHidden(empty, found.length > 0);
-    if (!found.length) setText(empty, t(state.view.flows.length ? "ui.flows.no_match" : "ui.flows.empty"));
+    showNoFlows(found.length);
+    setHidden($("flows-hint"), !found.length || state.selectedId !== null);
     renderMore($("flow-more"), found.length - shown.length, ROW_STEP);
+  };
+
+  const showNoFlows = (count) => {
+    if (count) setHidden($("flow-empty"), true);
+    else if (state.view.flows.length) setEmpty($("flow-empty"), "ui.flows.no_match", "ui.flows.no_match_hint");
+    else setEmpty($("flow-empty"), "ui.flows.empty", "ui.flows.empty_hint");
   };
 
   const countText = (count) =>
@@ -550,6 +570,7 @@
 
   const setMode = (mode) => {
     state.mode = mode;
+    state.rowLimit = ROW_STEP;
     renderFlows();
     $("table-scroll").scrollTop = 0;
     writeUrl();
@@ -563,6 +584,312 @@
     state.mode = "flows";
     filtersChanged();
     $("flows-title").focus({ preventScroll: true });
+  };
+
+  /* ---------- Web requests ---------- */
+
+  const requests = { revision: 0, all: new Map(), rows: new Map(), scope: null, loading: false, windowOpen: false, notice: "" };
+  const detail = { id: null, data: null, view: "response" };
+
+  const loadRequests = async () => {
+    if (requests.loading) return;
+    requests.loading = true;
+    try {
+      const response = await fetch(`/api/requests?after=${requests.revision}`);
+      if (!response.ok) return;
+      const update = await response.json();
+      if (update.revision < requests.revision) {
+        // KURO was started again.
+        requests.all.clear();
+        requests.revision = 0;
+        return;
+      }
+      const changed = update.revision !== requests.revision || update.window !== requests.windowOpen;
+      requests.revision = update.revision;
+      requests.windowOpen = update.window;
+      for (const request of update.requests) requests.all.set(request.id, request);
+      for (const id of requests.all.keys()) if (update.first === null || id < update.first) requests.all.delete(id);
+      if (!changed) return;
+      if (state.mode === "requests") renderFlows();
+      if (update.requests.some((request) => request.id === detail.id)) loadDetail();
+    } catch { /* the connection state is shown elsewhere */ } finally {
+      requests.loading = false;
+    }
+  };
+
+  const requestUrl = (request) => (request.method ? `${request.scheme}://${request.host}${request.path}` : request.server);
+  const requestAddress = (request) => clean(request.method ? `${request.host}${request.path}` : request.server);
+  const requestType = (request) => clean((request.messages ? "websocket" : request.mime ?? "").replace(/^(application|text)\/(x-)?/, ""));
+  const formatMs = (ms) => (ms < 1000 ? fmt.millisecond.format(ms) : fmt.seconds.format(ms / 1000));
+  const statusLevel = (status) => (status >= 500 ? "critical" : status >= 400 ? "warning" : null);
+
+  const inScope = (request) => {
+    if (!requests.scope) return true;
+    const ends = [requests.scope.local, requests.scope.remote];
+    return ends.includes(request.client) && ends.includes(request.server);
+  };
+
+  const createRequestRow = (id) => {
+    const tr = el("tr");
+    const cells = ["r-status", "r-method", "r-url", "r-type", "r-size", "r-time", "r-process"].map((name) => el("td", name));
+    for (const cell of cells) cell.translate = false;
+    const open = el("button", "row-open");
+    open.type = "button";
+    cells[2].append(open);
+    tr.append(...cells);
+    tr.addEventListener("click", () => openRequest(id));
+    return { tr, open, cells };
+  };
+
+  const renderRequests = (words) => {
+    const { open: focused } = [...requests.rows.values()].find((row) => row.open === document.activeElement) ?? {};
+    const found = [...requests.all.values()].filter(inScope).filter((request) => {
+      if (!words.length) return true;
+      const text = fold([requestAddress(request), request.method, request.status ?? "", request.mime ?? "", request.process ?? ""].join("\n"));
+      return words.every((word) => text.includes(word));
+    }).reverse();
+    const shown = found.slice(0, state.rowLimit);
+    const wanted = shown.map((request) => {
+      let row = requests.rows.get(request.id);
+      if (!row) { row = createRequestRow(request.id); requests.rows.set(request.id, row); }
+      setText(row.cells[0], request.status === null ? "…" : String(request.status));
+      setAttr(row.cells[0], "data-severity", statusLevel(request.status));
+      setText(row.cells[1], request.method || request.protocol);
+      setText(row.open, requestAddress(request));
+      setAttr(row.open, "title", clean(requestUrl(request)).slice(0, 1000));
+      setText(row.cells[3], requestType(request));
+      setText(row.cells[4], request.size ? formatBytes(request.size) : "–");
+      setText(row.cells[5], request.status === null ? "–" : formatMs(request.duration_ms));
+      setText(row.cells[6], request.process ? clean(request.process) : t("ui.value.unknown"));
+      return row.tr;
+    });
+    reconcile($("request-rows"), wanted, pinnedChild($("request-rows")));
+    const present = new Set(shown.map((request) => request.id));
+    for (const id of requests.rows.keys()) if (!present.has(id)) requests.rows.delete(id);
+    if (focused && !focused.isConnected) $("flows-title").focus({ preventScroll: true });
+
+    const total = requests.all.size;
+    setText($("flow-count"), t("ui.requests.count", { shown: fmt.integer.format(found.length), total: fmt.integer.format(total) }));
+    const socket = isSocketMode();
+    const hint = requests.notice || (requests.windowOpen ? "ui.requests.window_open" : "ui.requests.hint");
+    setText($("request-hint"), t(socket ? "ui.requests.needs_capture" : hint));
+    setHidden($("open-browser"), socket);
+    setText($("open-browser"), t(requests.windowOpen ? "ui.requests.open_another" : "ui.requests.open_browser"));
+    for (const id of ["request-clear", "request-har"]) setHidden($(id), !total);
+    setHidden($("request-scope"), !requests.scope);
+    if (requests.scope) setText($("request-scope-text"), t("ui.requests.only", { name: requests.scope.name }));
+    const empty = $("flow-empty");
+    setHidden(empty, found.length > 0);
+    if (!found.length) setEmpty(empty, total ? "ui.requests.no_match" : "ui.requests.empty");
+    renderMore($("flow-more"), found.length - shown.length, ROW_STEP);
+  };
+
+  // Actions that change something carry a header that other sites cannot send.
+  const act = (path) => fetch(path, { method: "POST", headers: { "X-Kuro": "1" } });
+
+  const openBrowser = async () => {
+    const button = $("open-browser");
+    button.disabled = true;
+    try {
+      const { ok, status } = await act("/api/browser");
+      requests.notice = ok ? "" : status === 404 ? "ui.requests.no_browser" : "ui.requests.browser_failed";
+      if (ok) requests.windowOpen = true;
+    } catch {
+      requests.notice = "ui.requests.browser_failed";
+    }
+    button.disabled = false;
+    renderFlows();
+  };
+
+  const clearRequests = async () => {
+    await act("/api/clear").catch(() => {});
+    await loadRequests();
+    $("flows-title").focus({ preventScroll: true });
+  };
+
+  // Lists the requests made on one connection.
+  const showRequestsOf = (flow) => {
+    const remote = flow.remote_host ?? remoteAddress(flow);
+    requests.scope = { local: localAddress(flow), remote: remoteAddress(flow), name: clean(remote) };
+    state.filters.q = "";
+    $("search").value = "";
+    if ($("packets").open) $("packets").close();
+    closeDrawer();
+    setMode("requests");
+    $("flows-title").focus({ preventScroll: true });
+  };
+
+  const openRequest = (id) => {
+    Object.assign(detail, { id, data: null, view: "response" });
+    renderDetail();
+    $("request").showModal();
+    loadDetail();
+  };
+
+  const loadDetail = async () => {
+    const { id } = detail;
+    if (id === null) return;
+    try {
+      const response = await fetch(`/api/request?id=${id}`);
+      const data = response.ok ? await response.json() : null;
+      if (detail.id !== id) return;
+      if (data) {
+        if (!detail.data && data.messages) detail.view = "messages";
+        detail.data = data;
+      } else if (!detail.data) detail.data = { gone: true };
+    } catch { return; }
+    renderDetail();
+  };
+
+  const fact = (key, value, mono) => {
+    const box = el("div", "detail detail-half");
+    const dd = el("dd", mono ? "mono" : "", value);
+    dd.translate = false;
+    box.append(el("dt", "", t(key)), dd);
+    return box;
+  };
+
+  const renderDetail = () => {
+    const { data, view } = detail;
+    const content = $("request-content");
+    setHidden($("request-body"), !data);
+    if (!data) { setText($("request-title"), "…"); setText($("request-kicker"), ""); return; }
+    if (data.gone) {
+      $("request-facts").replaceChildren();
+      $("request-headers").replaceChildren();
+      content.replaceChildren(el("p", "empty", t("ui.request.gone")));
+      return;
+    }
+    setText($("request-title"), requestAddress(data));
+    setText($("request-kicker"), [data.method, data.status, data.process && clean(data.process)].filter(Boolean).join(" · "));
+    for (const button of document.querySelectorAll("[data-request-view]")) {
+      setAttr(button, "aria-pressed", String(button.dataset.requestView === view));
+    }
+    setHidden($("request-messages-tab"), !data.messages);
+    setHidden($("request-curl"), !data.method);
+    const part = view === "request" ? data.request : data.response;
+    setHidden($("request-save"), view === "messages" || part.body.kind === "none");
+    setAttr($("request-save"), "href", `/api/body?id=${data.id}&sent=${view === "request"}`);
+
+    // Rebuilding would lose the scroll position and any selected text.
+    const signature = JSON.stringify([data.id, view, state.lang, data.status, data.size, data.sent, data.messages, data.done]);
+    if (content.dataset.signature === signature) return;
+    const stay = view === "messages" ? content.scrollTop + content.clientHeight < content.scrollHeight - 40 : true;
+    const top = content.dataset.id === String(data.id) && content.dataset.view === view ? content.scrollTop : 0;
+    Object.assign(content.dataset, { signature, id: data.id, view });
+
+    $("request-facts").replaceChildren(
+      fact("ui.requests.status", data.status === null ? "–" : String(data.status), true),
+      fact("ui.requests.duration", formatMs(data.duration_ms)),
+      fact("ui.requests.size", view === "request" ? formatBytes(data.sent) : formatBytes(data.size)),
+      fact("ui.drawer.protocol", [data.protocol, data.tls ?? t("ui.request.unencrypted")].filter((v, i, all) => all.indexOf(v) === i).join(", ")),
+    );
+    $("request-headers").replaceChildren(...part.headers.flatMap(([name, value]) => [el("dt", "", clean(name)), el("dd", "mono", clean(value))]));
+    content.replaceChildren(...(view === "messages" ? describeMessages(data) : describeBody(data, part, view)));
+    content.scrollTop = view === "messages" && !stay ? content.scrollHeight : top;
+  };
+
+  const describeMessages = (data) => {
+    const list = el("ul", "messages");
+    for (const frame of data.frames) {
+      const li = el("li", frame.outgoing ? "message is-out" : "message is-in");
+      const head = el("p", "message-head", `${frame.outgoing ? "↑" : "↓"} ${t(frame.outgoing ? "ui.packets.sent" : "ui.packets.received")} · ${fmt.time.format(new Date(frame.ts))} · ${formatBytes(frame.len)}`);
+      const text = el("pre", "dump dump-text");
+      text.translate = false;
+      if (frame.text === null) text.textContent = t("ui.request.binary_message");
+      else fillText(text, frame.text.slice(0, 20000), looksJson(frame.text));
+      li.append(head, text);
+      list.append(li);
+    }
+    return [list];
+  };
+
+  const pairs = (text) => [...new URLSearchParams(text)].slice(0, 500);
+
+  const pairList = (title, list) => {
+    const box = el("div", "pairs");
+    const dl = el("dl", "headers");
+    dl.translate = false;
+    dl.append(...list.flatMap(([name, value]) => [el("dt", "", clean(name)), el("dd", "mono", clean(value))]));
+    box.append(el("h3", "", t(title)), dl);
+    return box;
+  };
+
+  const looksJson = (text) => /^\s*[[{]/.test(text);
+
+  // Colours the parts of JSON. Everything stays plain text in the page.
+  const JSON_PARTS = /("(?:\\.|[^"\\])*")(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+  const MAX_COLOURED = 200000;
+
+  const fillText = (node, text, json) => {
+    let shown = text;
+    if (json) {
+      try { shown = JSON.stringify(JSON.parse(text), null, 2); } catch { json = false; }
+    }
+    if (!json || shown.length > MAX_COLOURED) { node.textContent = shown; return; }
+    let at = 0;
+    for (const match of shown.matchAll(JSON_PARTS)) {
+      if (match.index > at) node.append(shown.slice(at, match.index));
+      const kind = match[2] ? "json-key" : match[1] ? "json-text" : "json-value";
+      node.append(el("span", kind, match[1] ?? match[0]));
+      if (match[2]) node.append(match[2]);
+      at = match.index + match[0].length;
+    }
+    node.append(shown.slice(at));
+  };
+
+  const describeBody = (data, part, view) => {
+    const { body } = part;
+    const nodes = [];
+    if (view === "request" && data.path.includes("?")) nodes.push(pairList("ui.request.parameters", pairs(data.path.slice(data.path.indexOf("?") + 1))));
+    if (body.kind === "none") {
+      if (!nodes.length || view === "response") nodes.push(el("p", "empty", t(data.done ? "ui.request.no_body" : "ui.request.waiting")));
+      return nodes;
+    }
+    const box = el("div");
+    box.append(el("h3", "", `${t("ui.request.content")} · ${formatBytes(body.len)}`));
+    if (body.kind === "image") {
+      const image = el("img", "body-image");
+      image.alt = t("ui.request.image");
+      image.src = `data:${body.mime};base64,${body.data}`;
+      box.append(image);
+    } else if (body.kind === "binary") {
+      const text = el("pre", "dump", hexDump(body.data.match(/../g) ?? [], 16));
+      text.translate = false;
+      box.append(el("p", "packet-note", t("ui.request.binary")), text);
+    } else if (body.mime === "application/x-www-form-urlencoded") {
+      box.replaceChildren(pairList("ui.request.form", pairs(body.data)));
+    } else {
+      const text = el("pre", "dump dump-text");
+      text.translate = false;
+      fillText(text, body.data, /json/.test(body.mime ?? "") || (!body.mime && looksJson(body.data)));
+      box.append(text);
+    }
+    if (body.cut) box.append(el("p", "packet-note", t("ui.request.cut")));
+    nodes.push(box);
+    return nodes;
+  };
+
+  // For a POSIX shell, where nothing inside single quotes is special.
+  const curlCommand = (data) => {
+    const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+    const skip = new Set(["host", "content-length", "accept-encoding", "connection"]);
+    const lines = [`curl ${quote(requestUrl(data))}`];
+    if (data.method !== "GET") lines.push(`-X ${quote(data.method)}`);
+    for (const [name, value] of data.request.headers) if (!skip.has(name.toLowerCase())) lines.push(`-H ${quote(`${name}: ${value}`)}`);
+    if (data.request.body.kind === "text") lines.push(`--data-raw ${quote(data.request.body.data)}`);
+    lines.push("--compressed");
+    return lines.join(" \\\n  ");
+  };
+
+  let copyTimer = 0;
+  const copyCurl = async () => {
+    const button = $("request-curl");
+    let key = "ui.request.copied";
+    try { await navigator.clipboard.writeText(curlCommand(detail.data)); } catch { key = "ui.request.copy_failed"; }
+    setText(button, t(key));
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => setText(button, t("ui.request.copy_curl")), 2000);
   };
 
   /* ---------- Traffic chart ---------- */
@@ -806,9 +1133,13 @@
     const names = { process: processName(flow), server: remote ? clean(remote) : t("ui.value.none") };
     setText($("story-lead"), t(flow.listening || !remote ? "ui.story.lead_listening" : `ui.story.lead_${use}`, names));
     const total = (outgoing) => formatBytes(list.reduce((sum, packet) => sum + (packet.outgoing === outgoing ? packet.payload_len : 0), 0));
+    const read = state.view?.flows.find((item) => item.id === flow.id)?.requests ?? flow.requests;
     const secret = list.some((packet) => packet.kind === "encrypted" || packet.kind === "tls");
     setText($("story-note"), list.length
-      ? `${t("ui.story.totals", { sent: total(true), received: total(false) })} ${secret ? t("ui.story.secret") : ""}`.trim() : "");
+      ? `${t("ui.story.totals", { sent: total(true), received: total(false) })} ${secret && !read ? t("ui.story.secret") : ""}`.trim() : "");
+    setText($("story-key"), secret && !read ? t("ui.story.how_to_read") : "");
+    setHidden($("story-requests"), !read);
+    if (read) setText($("story-requests"), t("ui.requests.of_flow", { count: fmt.integer.format(read) }));
 
     const steps = tellStory(list, flow.remote_host).slice(-300);
     const box = $("story-list");
@@ -981,6 +1312,8 @@
     const socket = isSocketMode();
     setHidden($("d-traffic"), socket);
     setHidden($("open-packets"), socket || !known(flow.packets));
+    setHidden($("open-requests"), !flow.requests);
+    if (flow.requests) setText($("open-requests"), t("ui.requests.of_flow", { count: fmt.integer.format(flow.requests) }));
     setHidden($("d-unavailable"), !socket);
     const reason = state.view.status.mode_note;
     setText($("d-reason"), reason ? t(reason) : "");
@@ -1081,7 +1414,8 @@
   const renderAlerts = () => {
     const empty = $("alert-empty");
     if (!state.view) {
-      setText(empty, t(state.link === "connecting" ? "ui.alerts.loading" : "ui.flows.load_failed"));
+      if (state.link === "connecting") setEmpty(empty, "ui.alerts.loading");
+      else setEmpty(empty, "ui.flows.load_failed", "ui.flows.load_failed_hint");
       return;
     }
     const alerts = state.view.alerts;
@@ -1116,8 +1450,8 @@
     reconcile(list, wanted, pinnedChild(list));
     const present = new Set(shown.map((alert) => alert.id));
     for (const id of alertRows.keys()) if (!present.has(id)) alertRows.delete(id);
+    setEmpty(empty, "ui.alerts.empty", "ui.alerts.empty_hint");
     setHidden(empty, alerts.length > 0);
-    setText(empty, t("ui.alerts.empty"));
     renderMore($("alert-more"), alerts.length - shown.length, ALERT_STEP);
   };
 
@@ -1153,13 +1487,14 @@
     setHidden($("lost-text"), !(lost && state.view));
 
     $("pause").classList.toggle("is-paused", state.paused);
+    root.classList.toggle("is-paused", state.paused);
     setText($("pause-text"), t(state.paused ? "ui.action.resume" : "ui.action.pause"));
 
     if (!state.view) return;
     const { status, receivedAt } = state.view;
     const note = state.paused ? "ui.paused_hint" : status.mode_note;
     setText($("mode-note"), note ? t(note) : "");
-    setText($("updated"), t("ui.updated", { time: fmt.time.format(receivedAt) }));
+    setText($("updated"), t(state.paused ? "ui.paused_at" : "ui.updated", { time: fmt.time.format(receivedAt) }));
     setText($("uptime"), t("ui.uptime", { time: formatDuration(status.uptime_secs) }));
   };
 
@@ -1184,6 +1519,7 @@
     renderDrawer();
     renderAlerts();
     renderPackets();
+    renderDetail();
   };
 
   /* ---------- Live updates ---------- */
@@ -1224,6 +1560,7 @@
     renderAll();
     announceAlerts();
     loadPackets();
+    loadRequests();
   };
 
   const connect = () => {
@@ -1278,7 +1615,7 @@
     const key = params.get("sort");
     if (key && Object.hasOwn(COLUMNS, key)) state.sort = { key, dir: params.get("dir") === "desc" ? "desc" : "asc" };
     wantedFlow = params.get("flow");
-    if (params.get("view") === "apps") state.mode = "apps";
+    if (["apps", "requests"].includes(params.get("view"))) state.mode = params.get("view");
     $("search").value = state.filters.q;
     for (const input of $("filters").elements.proto) input.checked = input.value === state.filters.proto;
   };
@@ -1294,7 +1631,7 @@
         params.set("sort", state.sort.key);
         params.set("dir", state.sort.dir);
       }
-      if (state.mode === "apps") params.set("view", "apps");
+      if (state.mode !== "flows") params.set("view", state.mode);
       if (state.selectedId !== null) params.set("flow", state.selectedId);
       const query = params.toString();
       window.history.replaceState(null, "", query ? `?${query}` : window.location.pathname);
@@ -1353,6 +1690,18 @@
     });
     $("chart").addEventListener("pointerleave", () => { chart.hover = null; renderChart(); });
 
+    $("open-browser").addEventListener("click", openBrowser);
+    $("request-clear").addEventListener("click", clearRequests);
+    $("request-scope").addEventListener("click", () => { requests.scope = null; renderFlows(); $("flows-title").focus({ preventScroll: true }); });
+    $("open-requests").addEventListener("click", () => showRequestsOf(state.selectedFlow));
+    $("story-requests").addEventListener("click", () => showRequestsOf(packets.flow));
+    $("request-close").addEventListener("click", () => $("request").close());
+    $("request").addEventListener("click", (event) => { if (event.target === $("request")) $("request").close(); });
+    $("request").addEventListener("close", () => { detail.id = null; detail.data = null; });
+    $("request-curl").addEventListener("click", copyCurl);
+    for (const button of document.querySelectorAll("[data-request-view]")) {
+      button.addEventListener("click", () => { detail.view = button.dataset.requestView; renderDetail(); });
+    }
     $("open-packets").addEventListener("click", openPackets);
     $("packets-close").addEventListener("click", () => $("packets").close());
     for (const button of document.querySelectorAll("[data-packets-view]")) {
@@ -1390,7 +1739,7 @@
     $("drawer-close").addEventListener("click", closeDrawer);
     $("scrim").addEventListener("click", closeDrawer);
     document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || $("packets").open) return;
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || $("packets").open || $("request").open) return;
       if (event.target === $("search") && $("search").value) return; // the field clears itself first
       closeDrawer();
     });

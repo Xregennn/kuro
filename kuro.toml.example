@@ -27,6 +27,16 @@ loopback = true
 # first. Contents are never written to disk. 0 keeps none.
 packet_memory_mb = 64
 
+[contents]
+# KURO puts web requests back together from the captured packets: unencrypted ones,
+# and encrypted ones whose keys it has been given.
+# Memory for them in MB, from 0 to 4096. Never written to disk. 0 turns this off.
+memory_mb = 64
+# Path of a Chromium-based browser for the readable window. Empty selects one.
+browser = ""
+# A key log file that your own programs write (SSLKEYLOGFILE), if you use one.
+key_log = ""
+
 [daemon]
 # Time between updates in milliseconds. Minimum 250.
 interval_ms = 1000
@@ -89,3 +99,9 @@ max_name_len = 80
 max_label_len = 40
 # Shannon entropy in bits per character. Lower values alert more often.
 entropy_threshold = 4.0
+
+# A password is sent without encryption, in a form, as JSON or as HTTP Basic
+# authentication. Needs packet capture. The password itself is not recorded.
+[rules.exposed_password]
+enabled = true
+severity = "critical"

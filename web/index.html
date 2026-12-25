@@ -95,6 +95,7 @@
           <div class="segmented segmented-small" role="group" aria-label="View" data-i18n-aria-label="ui.view.label">
             <button type="button" class="segment" data-view="flows" aria-pressed="true" data-i18n="ui.view.flows">Connections</button>
             <button type="button" class="segment" data-view="apps" aria-pressed="false" data-i18n="ui.view.apps">Apps</button>
+            <button type="button" class="segment" data-view="requests" aria-pressed="false" data-i18n="ui.view.requests">Requests</button>
           </div>
           <p class="panel-meta" id="flow-count"></p>
         </div>
@@ -119,6 +120,18 @@
           </div>
           <button type="button" class="button button-quiet" id="clear-filters" data-i18n="ui.filter.clear" hidden>Clear filters</button>
         </form>
+        <div class="request-bar" id="request-bar" hidden>
+          <p class="request-hint" id="request-hint" role="status"></p>
+          <div class="request-actions">
+            <button type="button" class="button button-chip" id="request-scope" hidden>
+              <span id="request-scope-text"></span>
+              <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/></svg>
+            </button>
+            <button type="button" class="button button-quiet" id="request-clear" data-i18n="ui.requests.clear">Clear list</button>
+            <a class="button" id="request-har" href="/api/har" download data-i18n="ui.requests.har">Save all (HAR)</a>
+            <button type="button" class="button button-accent" id="open-browser" data-i18n="ui.requests.open_browser">Open readable browser</button>
+          </div>
+        </div>
         <div class="table-scroll" id="table-scroll">
           <table id="flow-table" aria-labelledby="flows-title">
             <thead>
@@ -147,9 +160,24 @@
             </thead>
             <tbody id="app-rows"></tbody>
           </table>
-          <p class="empty" id="flow-empty" data-i18n="ui.flows.loading">Loading connections…</p>
+          <table id="request-table" class="app-table request-table" aria-labelledby="flows-title" hidden>
+            <thead>
+              <tr>
+                <th scope="col" class="r-status" data-i18n="ui.requests.status">Status</th>
+                <th scope="col" class="r-method" data-i18n="ui.requests.method">Method</th>
+                <th scope="col" class="r-url" data-i18n="ui.requests.address">Address</th>
+                <th scope="col" class="r-type" data-i18n="ui.requests.type">Type</th>
+                <th scope="col" class="r-size" data-i18n="ui.requests.size">Size</th>
+                <th scope="col" class="r-time" data-i18n="ui.requests.duration">Duration</th>
+                <th scope="col" class="r-process" data-i18n="ui.table.process">Process</th>
+              </tr>
+            </thead>
+            <tbody id="request-rows"></tbody>
+          </table>
+          <div class="empty" id="flow-empty"><p class="empty-title">Loading connections…</p><p class="empty-hint"></p></div>
           <div class="more" id="flow-more" hidden><button type="button" class="button"></button></div>
         </div>
+        <p class="flows-hint" id="flows-hint" data-i18n="ui.flows.select_hint" hidden>Select a connection to see its details.</p>
       </section>
 
       <div class="scrim" id="scrim" hidden></div>
@@ -174,14 +202,15 @@
             <div class="detail" id="d-host-row"><dt data-i18n="ui.drawer.host">Server name</dt><dd id="d-host" class="mono" translate="no"></dd></div>
             <div class="detail" id="d-service-row"><dt data-i18n="ui.drawer.service">Windows service</dt><dd id="d-service" translate="no"></dd></div>
             <div class="detail"><dt data-i18n="ui.drawer.executable">Executable</dt><dd id="d-exe" class="mono" translate="no"></dd></div>
-            <div class="detail detail-half"><dt data-i18n="ui.drawer.first_seen">First seen</dt><dd id="d-first" class="num"></dd></div>
-            <div class="detail detail-half"><dt data-i18n="ui.drawer.last_seen">Last seen</dt><dd id="d-last" class="num"></dd></div>
+            <div class="detail detail-half"><dt data-i18n="ui.drawer.first_seen">First seen</dt><dd id="d-first" class="mono"></dd></div>
+            <div class="detail detail-half"><dt data-i18n="ui.drawer.last_seen">Last seen</dt><dd id="d-last" class="mono"></dd></div>
           </dl>
           <button type="button" class="button button-primary" id="open-packets" data-i18n="ui.packets.open">View packet contents</button>
+          <button type="button" class="button button-secondary" id="open-requests" hidden></button>
           <dl class="details" id="d-traffic">
-            <div class="detail detail-half"><dt data-i18n="ui.drawer.bytes">Bytes</dt><dd id="d-bytes" class="num"></dd></div>
-            <div class="detail detail-half"><dt data-i18n="ui.drawer.byte_rate">Transfer rate</dt><dd id="d-rate" class="num"></dd></div>
-            <div class="detail"><dt data-i18n="ui.drawer.packets">Packets</dt><dd id="d-packets" class="num"></dd></div>
+            <div class="detail detail-half"><dt data-i18n="ui.drawer.bytes">Bytes</dt><dd id="d-bytes" class="mono"></dd></div>
+            <div class="detail detail-half"><dt data-i18n="ui.drawer.byte_rate">Transfer rate</dt><dd id="d-rate" class="mono"></dd></div>
+            <div class="detail"><dt data-i18n="ui.drawer.packets">Packets</dt><dd id="d-packets" class="mono"></dd></div>
             <div class="detail"><dt data-i18n="ui.drawer.dns_query">DNS query</dt><dd id="d-dns" class="mono" translate="no"></dd></div>
             <div class="detail"><dt data-i18n="ui.drawer.hex_preview">Hex preview (first 64 bytes)</dt><dd><pre id="d-hex" class="hex" translate="no"></pre></dd></div>
           </dl>
@@ -211,7 +240,7 @@
         </div>
       </div>
       <ul class="alert-list" id="alert-list"></ul>
-      <p class="empty" id="alert-empty" data-i18n="ui.alerts.loading">Loading alerts…</p>
+      <div class="empty" id="alert-empty"><p class="empty-title">Loading alerts…</p><p class="empty-hint"></p></div>
       <div class="more" id="alert-more" hidden><button type="button" class="button"></button></div>
     </section>
   </main>
@@ -235,6 +264,8 @@
     <div class="story" id="story">
       <p class="story-lead" id="story-lead"></p>
       <p class="packet-note" id="story-note"></p>
+      <p class="packet-note" id="story-key"></p>
+      <button type="button" class="button" id="story-requests" hidden></button>
       <ol class="story-list" id="story-list"></ol>
       <p class="empty" id="story-empty"></p>
     </div>
@@ -261,6 +292,34 @@
       </div>
     </div>
     <p class="packets-foot" data-i18n="ui.packets.privacy"></p>
+  </dialog>
+
+  <dialog class="packets request" id="request" aria-labelledby="request-title">
+    <div class="packets-head">
+      <div class="drawer-heading">
+        <p class="drawer-kicker" id="request-kicker" translate="no"></p>
+        <h2 id="request-title" translate="no"></h2>
+      </div>
+      <div class="segmented" role="group" aria-label="View" data-i18n-aria-label="ui.view.label">
+        <button type="button" class="segment" data-request-view="response" aria-pressed="true" data-i18n="ui.request.response">Response</button>
+        <button type="button" class="segment" data-request-view="request" aria-pressed="false" data-i18n="ui.request.request">Request</button>
+        <button type="button" class="segment" data-request-view="messages" aria-pressed="false" id="request-messages-tab" hidden data-i18n="ui.request.messages">Messages</button>
+      </div>
+      <button type="button" class="button" id="request-curl" data-i18n="ui.request.copy_curl">Copy as cURL</button>
+      <a class="button" id="request-save" download data-i18n="ui.request.save">Save content</a>
+      <button type="button" class="button button-icon" id="request-close" aria-label="Close request" data-i18n-aria-label="ui.request.close">
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+    <div class="packets-body request-body" id="request-body">
+      <div class="packet-side request-side">
+        <dl class="details" id="request-facts"></dl>
+        <h3 data-i18n="ui.request.headers">Headers</h3>
+        <dl class="headers" id="request-headers" translate="no"></dl>
+      </div>
+      <div class="packet-view" id="request-content" tabindex="0"></div>
+    </div>
+    <p class="packets-foot" data-i18n="ui.request.privacy"></p>
   </dialog>
 
   <footer class="footer" data-behind>
